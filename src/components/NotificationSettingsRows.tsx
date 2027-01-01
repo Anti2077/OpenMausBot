@@ -17,6 +17,7 @@ import {
   type NotificationStatus, type TestOutcome,
 } from "@/lib/notification-status";
 import { requestNotificationPermission } from "@/lib/notify";
+import { BarkSettingsRow } from "./BarkSettingsRow";
 import { SettingRow, Switch } from "./SettingsPrimitives";
 
 /** `advanced` adds the finer switches: scheduled reports and the feed. */
@@ -28,6 +29,7 @@ export function NotificationRows({ simple = false, advanced = false }: { simple?
       {advanced && <ReportNotificationsRow simple={simple} />}
       <NotificationSoundsRow simple={simple} />
       {advanced && <NotificationFeedRow simple={simple} />}
+      <BarkSettingsRow />
     </>
   );
 }
