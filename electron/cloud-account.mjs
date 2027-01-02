@@ -1,6 +1,6 @@
 import { createManagedDesktopStore, retryDelay, unreadableRecord } from "./managed-desktop.mjs";
 import { CLOUD_MACHINE_CONNECTABLE, cloudUnreachableText, parseCloudCredit, parseCloudLanding, parseCloudOffer, parseCloudPurchase, parseCloudSummary, parseCloudTeams, parseCloudRoom, parseCloudTrial, parseCloudUsage, parsePairingGrant, parsePublicOffer, withoutTrial } from "./cloud-home.mjs";
-import { CLOUD_ID, CLOUD_SWATCHES, cleanCloudListName, ORGANIZATION_BLOCKS, otherOwnClouds, ownCloud, parseCloudList, parseCloudRenewal, parseOrganizations, releaseVersion } from "./cloud-list.mjs";
+import { CLOUD_ID, CLOUD_SWATCHES, cleanCloudListName, ORGANIZATION_BLOCKS, otherOwnClouds, ownCloud, parseAddTrialDays, parseCloudList, parseCloudRenewal, parseOrganizations, releaseVersion } from "./cloud-list.mjs";
 import { anyOperation, OPERATION_REFRESH_MS } from "./cloud-operation.mjs"; import { IDLE_REFRESH_MS, jittered, jitteredBelow, REFRESH_MS, sessionRetryWait } from "./cloud-cadence.mjs";
 import { planTeam, teamPlan } from "./cloud-team-plan.mjs";
 import { cleanCode, cleanEmail, failureKind, parseSignInStart, READ_WAIT_MS, resetOffered, retryAfterSeconds, settledWithin, SIGN_IN_START, SIGN_IN_TRIES, SIGN_IN_VERIFY, signInBlock, signInIdentity, startFailure, verificationWarning, verifyFailure } from "./cloud-signin.mjs";
@@ -35,12 +35,12 @@ const CHECKING_AFTER = 2;
 const MAX_ENROLL_SECONDS = 1800;
 const OFFER_MS = 10 * 60_000, OFFER_RETRY_MS = 30_000;
 const CHECKOUT_WATCH_MS = 30 * 60_000, CHECKOUT_KEPT_MS = 24 * 3600_000;
-export const CHECKOUT_SOURCES = Object.freeze(["app_card", "app_howto", "app_menu", "app_settings", "app_routines", "app_pages", "app_whats_new_pro", "app_whats_new_team", "app_onboarding", "update_popup", "cloud_popup"]);
+export const CHECKOUT_SOURCES = Object.freeze(["app_card", "app_howto", "app_menu", "app_settings", "app_routines", "app_pages", "app_whats_new_pro", "app_whats_new_team", "app_onboarding", "update_popup", "cloud_popup", "app_missed_runs", "app_team_menu"]);
 export const UPGRADE_SOURCES = Object.freeze(["app_usage", "app_settings", "app_room", "upgrade_card_wait", "upgrade_card_memory", "upgrade_card_cpu", "upgrade_card_hours", "upgrade_card_disk", "upgrade_popup"]);
 const UPGRADE_TIERS = Object.freeze(["starter", "personal", "pro", "max"]);
 const UPGRADE_REFUSALS = Object.freeze(["payment_failed", "not_subscribed", "already_on_plan", "plan_change_unavailable", "confirmation_required", "price_changed", "rate_limited"]);
 const CONFIRMATION = /^[A-Za-z0-9_-]{43}$/;
-export { cancelSurvey, CLOUD_CANCEL_ANSWERS } from "./cloud-cancel-survey.mjs";
+export { cancelSurvey } from "./cloud-cancel-survey.mjs";
 import { cancelSurvey } from "./cloud-cancel-survey.mjs";
 const SURVEY_WAIT_MS = 8_000;
 /** Why the Admin won't open another Cloud's checkout now (POST clouds, 409 `addBlocked`; contract v1). */
@@ -82,10 +82,12 @@ const mausbotCopy = (installation, renewal) => (installation ? { installation, .
 const signInEnded = error => [401, 403].includes(error?.status) && error.code === "invalid_token";
 const sameHint = (left, right) => (left?.tier ?? null) === (right?.tier ?? null) && (left?.active ?? null) === (right?.active ?? null);
 /** Whether the Admin opens another Cloud's checkout for this account now, as its session says (`canAdd` and
- * `addBlocked`, both optional): without its word the answer is yes, and POST clouds says otherwise. */
+ * `addBlocked`, both optional): without its word the answer is yes, and POST clouds says otherwise. `trialDays`: what
+ * adding a team plan's Cloud starts (cloud-list.mjs `parseAddTrialDays`), only when the Admin says. */
 function addOffer(result) {
-  if (result?.canAdd !== false) return { canAdd: true };
-  return { canAdd: false, blocked: ADD_BLOCKS.includes(result.addBlocked) ? result.addBlocked : "cap" };
+  const trialDays = parseAddTrialDays(result?.addTrialDays), said = trialDays ? { trialDays } : {};
+  if (result?.canAdd !== false) return { canAdd: true, ...said };
+  return { canAdd: false, blocked: ADD_BLOCKS.includes(result.addBlocked) ? result.addBlocked : "cap", ...said };
 }
 
 export function createCloudAccountClient({ store, openBrowser, platform, deviceName, appVersion,
@@ -168,7 +170,7 @@ export function createCloudAccountClient({ store, openBrowser, platform, deviceN
       if (!response.ok) throw Object.assign(new Error("Cloud request failed."), { status: response.status, opaque: true, ...retryAfter });
       throw new Error("Invalid Cloud response.");
     }
-    if (!response.ok) throw Object.assign(new Error("Cloud request failed."), { status: response.status, code: data?.error, interval: data?.interval, blocked: data?.addBlocked, ...retryAfter,
+    if (!response.ok) throw Object.assign(new Error("Cloud request failed."), { status: response.status, code: data?.error, interval: data?.interval, blocked: data?.addBlocked, suggestion: data?.suggestion, ...retryAfter,
       ...(typeof data?.checkoutUrl === "string" ? { checkoutUrl: data.checkoutUrl } : {}) });
     return data;
   }
@@ -360,9 +362,10 @@ export function createCloudAccountClient({ store, openBrowser, platform, deviceN
     const stamp = reset();
     opened = intent ? { plan: intent.plan, source: intent.source, startedAt: now(), signIn: true } : null;
     publish({ status: "connecting" });
+    let failure = "failed";
     try {
       if (!text(deviceName, 100) || !["darwin", "win32", "linux"].includes(platform)) throw new Error("Invalid desktop.");
-      const result = await request("authorize", { method: "POST", body: { deviceName, platform, ...(text(appVersion, 40) ? { appVersion } : {}) } });
+      const result = await request("authorize", { method: "POST", body: { deviceName, platform, ...(text(appVersion, 40) ? { appVersion } : {}) } }).catch(error => { failure = startFailure(error); throw error; });
       if (!current(stamp)) return state();
       if (result.cloudContractVersion !== 1 || !PRIVATE_CODE.test(result.deviceCode) || !CODE.test(result.userCode) ||
         result.verificationUriComplete !== `${origin}/cloud/desktop?code=${result.userCode}` || !Number.isSafeInteger(result.expiresIn) || result.expiresIn < 1 || result.expiresIn > MAX_ENROLL_SECONDS ||
@@ -372,7 +375,7 @@ export function createCloudAccountClient({ store, openBrowser, platform, deviceN
       publish({ status: "connecting", enrollment: { userCode: result.userCode, expiresAt: pending.expiresAt } });
       await openBrowser(pending.verificationUri);
       if (current(stamp)) schedule(poll, pending.interval);
-    } catch (error) { if (current(stamp)) { warn(`[cloud] browser sign-in could not start: ${failureKind(error)}`); pending = null; opened = null; publish({ status: "signed-out", message: "signin-failed" }); } }
+    } catch (error) { if (current(stamp)) { warn(`[cloud] browser sign-in could not start: ${failureKind(error)}`); pending = null; opened = null; publish({ status: "signed-out", message: "signin-failed", failure }); } }
     return state();
   }
   /** Why a sign-in can't start now (the sheet says so, with the one thing to do), after a sign-out or a read under way ends. */
@@ -399,8 +402,9 @@ export function createCloudAccountClient({ store, openBrowser, platform, deviceN
       return { outcome: "sent", email: address, expiresAt: emailed.expiresAt, resendAt: now() + started.resendAfter * 1000, signupOpen: started.signupOpen };
     } catch (error) {
       if (!current(stamp)) return { outcome: "failed" };
-      const outcome = startFailure(error); if (outcome === "failed") warn(`[cloud] email sign-in could not start: ${failureKind(error)}`);
-      return { outcome };
+      const outcome = startFailure(error); if (["failed", "unreachable", "mail-unavailable"].includes(outcome)) warn(`[cloud] email sign-in could not start: ${failureKind(error)}`);
+      const suggestion = outcome === "check-email" ? cleanEmail(error.suggestion) : null;
+      return { outcome, ...(suggestion ? { suggestion } : {}) };
     }
   }
   /** Checks the code; on success the token is stored like the browser sign-in's and the session is read at once. */
@@ -901,14 +905,14 @@ export function createCloudAccountClient({ store, openBrowser, platform, deviceN
      * when there is no sign-in, the Admin says the plan is not active (402) or
      * it does not offer X research (404). Never kept on disk. The relay must
      * be on the Cloud's own origin: the token goes nowhere else. */
-    async xResearchAccess() {
+    async xResearchAccess(meeting = false) {
       const current = grant; if (quiet) throw new Error("Another account is taking over."); if (!current) return null; // never the account before's sign-in
       let result;
-      try { result = await request("services/x", { method: "POST", body: {}, token: current.token }); }
+      try { result = await request(meeting ? "services/meeting" : "services/x", { method: "POST", body: {}, token: current.token }); }
       catch (error) { if (error?.status === 402 || error?.status === 404) return null; throw error; }
       let relay = null;
       try { relay = typeof result?.url === "string" ? new URL(result.url) : null; } catch { relay = null; }
-      if (result?.cloudContractVersion !== 1 || !relay || relay.origin !== origin || typeof result.token !== "string" || !/^omb_xd_[A-Za-z0-9_-]{43}$/.test(result.token)) {
+      if (result?.cloudContractVersion !== 1 || !relay || relay.origin !== origin || typeof result.token !== "string" || !(meeting ? /^omb_md_[A-Za-z0-9_-]{43}$/ : /^omb_xd_[A-Za-z0-9_-]{43}$/).test(result.token)) {
         throw new Error("Invalid Cloud X research response.");
       }
       return { url: result.url, token: result.token };

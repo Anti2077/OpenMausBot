@@ -46,8 +46,9 @@ desktop, headless and on a Cloud.
   to stop or change it. Sections:
   1. **Needs you**: emails waiting on a reply, failed or missed routines,
      meetings that clash, an app that can't be read ("Couldn't read Gmail ·
-     Reconnect Gmail in Connected apps"), a signed-out AI, a usage limit, a
-     question a bot is waiting on;
+     Reconnect Gmail in Connected apps"; one that is signed out has a message
+     of its own and is no reason for a brief), a signed-out AI, a usage limit,
+     a question a bot is waiting on;
   2. **Your day**: today's meetings, with Join for an https meeting link;
   3. **Important emails**: what the watch picked, each with a one-line why,
      **Draft a reply**, **Open in Gmail** and **Dismiss**;
@@ -75,7 +76,10 @@ there is no brief at all. Its row says
    here but signed out, or outside the bot's limit, is never swapped for
    another: the check shows "Reconnect it in Connected apps". A choice naming
    no account here (it came with a move or a restore) counts as none, and moves
-   and team backups leave `accounts` out. The person's own address is read
+   and team backups leave `accounts` out. An app the person is signed out of is
+   trouble too, never "nothing new": when the bot may use no other account of
+   the app these checks read, and when no app is left for the check (Gmail or
+   Outlook for `mail`). The person's own address is read
    again whenever the Gmail account in use changes. Where an app has another
    account, the run is told the account id to name, and OpenMausBot refuses its
    calls to that app that name none or another (its id or its alias); the
@@ -121,8 +125,9 @@ there is no brief at all. Its row says
    mail it is) and Clef decides important, needs a reply, or skip, hearing the
    senders the person recently dismissed. Only important and needs-a-reply
    mail becomes rows; the why is built in plain code from what was read. The
-   helper models can't act, so no fence is needed. If they fail, the mail
-   waits for the next check. A full AI turn runs only for meeting prep, or when
+   helper models can't act, so no fence is needed. An email whose decision
+   fails waits for the next check, or goes to the AI run on Claude; the emails
+   they did sort are kept. A full AI turn runs only for meeting prep, or when
    the person presses Draft a reply. Without any helper model, the AI run sorts
    mail as above, on Claude only.
 4. **Deliver to the brief** (`deliver: "brief"`): results become brief rows,
@@ -140,11 +145,20 @@ there is no brief at all. Its row says
   never fails for being busy.
 - **Throttle.** At most 24 AI runs in any 24 hours; then items wait.
 - **Boot.** The first checks wait two minutes after start.
+- **Connected apps.** A check reads the list of connected apps once and keeps to
+  the accounts it found. While no app the routine may read is connected, only
+  about one check an hour reads the list, so an app connected on another device
+  or on Composio's own site is noticed within about an hour, or when a sleeping
+  Cloud next wakes. The next check always reads it while an app is being
+  connected here, after one is removed or drops off the list, once the routine
+  or its bot may read another app, after a read that failed and after a Cloud's
+  sleep; **Run now** always does.
 - **Wake.** Only the checks' next on-time job (a reminder, a prep) keeps the
   desktop awake or wakes a sleeping Cloud. Plain mail checks run whenever the
   machine is awake anyway.
 - Every other routine keeps main's rules: one quick automatic retry, usage
-  limits waited out, one notice per owner cause.
+  limits waited out, one notice per owner cause and a reminder about once a day
+  while it lasts.
 
 ## State and privacy
 

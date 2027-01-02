@@ -9,6 +9,7 @@ import { forgetFavoriteModelsForTest, toggleFavoriteModel } from "@/lib/favorite
 
 const fixture = vi.hoisted(() => ({
   advanced: false,
+  ownerOrAdmin: true as boolean | null,
   instances: [] as InstanceInfo[],
   bots: [] as Bot[],
   dispatch: vi.fn(),
@@ -25,7 +26,7 @@ vi.mock("@/state/store", async (importOriginal) => ({
   }),
 }));
 vi.mock("@/lib/interface-mode", () => ({ useAdvancedMode: () => fixture.advanced, setAdvancedMode: () => {} }));
-vi.mock("@/lib/use-owner-or-admin", () => ({ useOwnerOrAdmin: () => true }));
+vi.mock("@/lib/use-owner-or-admin", () => ({ useOwnerOrAdmin: () => fixture.ownerOrAdmin }));
 vi.mock("./Avatar", () => ({ BotAvatar: () => null }));
 
 const { ModelPicker } = await import("./ModelPicker");
@@ -94,6 +95,7 @@ beforeEach(() => {
   localStorage.clear();
   forgetFavoriteModelsForTest();
   fixture.advanced = false;
+  fixture.ownerOrAdmin = true;
   fixture.bots = [];
   fixture.instances = [claude(three)];
   fixture.dispatch.mockReset();
@@ -108,6 +110,26 @@ beforeEach(() => {
 afterEach(() => {
   flushSync(() => root.unmount());
   host.remove();
+});
+
+it("requests Claude gateway discovery on Refresh, never on opening the picker", async () => {
+  fixture.advanced = true;
+  fixture.refreshModels.mockClear();
+  fixture.instances = [{
+    ...claude(three), access: "custom",
+    claudeEndpoint: {
+      baseUrl: "https://gateway.example", models: three.map(option => option.id), tokenSaved: true,
+      cacheKeepWarm: false, opusModel: "", sonnetModel: "", haikuModel: "", smallFastModel: "",
+    },
+  }];
+  render();
+  await openWith("click");
+  expect(fixture.refreshModels).not.toHaveBeenCalledWith("claude", true);
+  fixture.refreshModels.mockRejectedValueOnce(new Error("Gateway busy"));
+  menu()!.querySelector<HTMLButtonElement>("[data-model-refresh]")!.click();
+  await settle();
+  expect(fixture.refreshModels).toHaveBeenLastCalledWith("claude", true);
+  expect(fixture.dispatch).toHaveBeenCalledWith({ type: "error", message: "Gateway busy" });
 });
 
 describe("choosing a model with the keyboard", () => {
@@ -325,6 +347,15 @@ describe("choosing a model with the keyboard", () => {
 });
 
 describe("the full picker's search and the rows around it", () => {
+  it.each([false, null])("limits the reset hint to this thread without confirmed admin access (%s)", async (allowed) => {
+    fixture.advanced = true;
+    fixture.ownerOrAdmin = allowed;
+    fixture.instances = [claude(numbered(14))];
+    render(ownModelThread("model-1", "model-0"));
+    await openWith("click");
+    expect(document.querySelector("[data-follow-bot-model]")?.textContent).toContain("Reset the model and effort for this thread.");
+  });
+
   it("goes from the search to its first result and back, and up to the row above it, so Enter picks what was searched", async () => {
     fixture.advanced = true;
     fixture.instances = [claude(numbered(14))];
@@ -339,6 +370,7 @@ describe("the full picker's search and the rows around it", () => {
     expect(focused()).toBe(search);
     press("ArrowUp", search);
     expect(focused()?.hasAttribute("data-follow-bot-model")).toBe(true);
+    expect(focused()?.textContent).toContain("Reset the model and effort for this thread and new threads.");
     press("ArrowDown");
     expect(focused()).toBe(search);
     press("ArrowDown", search);
@@ -428,11 +460,10 @@ describe("DeepSeek thinking choices before a conversation starts", () => {
     const selected = { ...scout(), modelSelection: { instanceId: "deepseek", model } };
     render(selected);
     await openMain("click");
-    const select = document.querySelector<HTMLSelectElement>('select[aria-label="Reasoning variant"]')!;
-    expect(select).not.toBeNull();
-    expect([...select.options].map(option => option.textContent)).toEqual(["Use session setting", "off", "low", "high", "max"]);
-    select.value = "1";
-    flushSync(() => select.dispatchEvent(new Event("change", { bubbles: true })));
+    const pills = [...document.querySelectorAll<HTMLButtonElement>("[data-variant-pill]")];
+    expect(pills.map(pill => pill.textContent)).toEqual(["off", "low", "high", "max"]);
+    expect(document.querySelector('[data-effort-auto="true"]')?.textContent).toBe("Use session setting");
+    flushSync(() => pills.find(pill => pill.dataset.variantPill === "low")!.click());
     const saved = fixture.dispatch.mock.lastCall![0];
     expect(saved).toMatchObject({ type: "setModel", botId: selected.id, threadId: selected.threadId,
       selection: { instanceId: "deepseek", model, variant: "low" } });
@@ -440,8 +471,9 @@ describe("DeepSeek thinking choices before a conversation starts", () => {
     root = createRoot(host);
     render({ ...selected, modelSelection: saved.selection });
     await openMain("click");
-    const restored = document.querySelector<HTMLSelectElement>('select[aria-label="Reasoning variant"]')!;
-    expect(restored.selectedOptions[0].textContent).toBe("low");
+    const restored = [...document.querySelectorAll<HTMLButtonElement>("[data-variant-pill]")]
+      .find(pill => pill.getAttribute("aria-pressed") === "true")!;
+    expect(restored.dataset.variantPill).toBe("low");
   });
 });
 
@@ -744,5 +776,36 @@ describe("starring a model", () => {
     flushSync(() => starFor("Model 7")!.click());
     expect(document.querySelector("[data-model-favorites]")).toBeNull();
     expect(document.querySelector("[data-simple-provider] [data-menu-row]")?.textContent).toBe("Model 7");
+  });
+});
+
+describe("older models behind Show all", () => {
+  const rows = () => [...document.querySelectorAll<HTMLElement>("[data-model-list] [data-menu-row]")];
+  const menuRow = (text: string) => rows().find((row) => row.textContent?.includes(text));
+  const olderShown = () => rows().some((row) => row.textContent?.startsWith("Claude Opus 5") && !row.textContent.includes("5.5"));
+
+  it("offers the way back to Suggested from the full list, even when it is short", async () => {
+    fixture.advanced = true;
+    fixture.instances = [claude([...three, { id: "claude-opus-5", label: "Claude Opus 5", older: true }])];
+    render(scout());
+    await openWith("click");
+    expect(olderShown()).toBe(false);
+    flushSync(() => menuRow("Show all")!.click());
+    expect(olderShown()).toBe(true);
+    flushSync(() => menuRow("Show suggested")!.click());
+    expect(olderShown()).toBe(false);
+    expect(menuRow("Show all")).toBeDefined();
+  });
+
+  it("keeps the keyboard focus in the menu when the list opens and folds", async () => {
+    fixture.advanced = true;
+    fixture.instances = [claude([...three, { id: "claude-opus-5", label: "Claude Opus 5", older: true }])];
+    render(scout());
+    await openWith("click");
+    menuRow("Show all")!.focus();
+    flushSync(() => menuRow("Show all")!.click());
+    expect(document.activeElement).toBe(menuRow("Show suggested"));
+    flushSync(() => menuRow("Show suggested")!.click());
+    expect(document.activeElement).toBe(menuRow("Show all"));
   });
 });

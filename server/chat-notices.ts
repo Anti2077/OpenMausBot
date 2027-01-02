@@ -10,6 +10,7 @@ export const CHAT_NOTICE = {
   "chat.notice.savedToThread": "Saved to this thread",
   "chat.notice.resumingAfterRestart": "Resuming after a restart",
   "chat.notice.imageRouteFallback": "The image model is unavailable, so this turn used the main model.",
+  "chat.notice.appAllowlistOversized": "{name}'s app allowlist is too large to filter its tool list. The full connected-app tool list is visible this turn; permissions are still enforced on every call. Remove some allowed tools to restore filtering.",
   "chat.notice.cutOffByRestart": "{name} was cut off by a restart; resuming",
   "chat.notice.stalled": "no activity for {minutes} minutes — the turn was stopped",
   "chat.notice.stalledCommand": "the command `{command}` ran for {minutes} minutes without finishing and looks stuck — the turn was stopped",
@@ -19,12 +20,17 @@ export const CHAT_NOTICE = {
   "chat.notice.engineExited": "the process running this turn's AI ended — the turn was stopped",
   "chat.notice.followupInterrupted":
     "Queued follow-up interrupted by restart or restore — it may have already run. Review the result before sending it again.",
-  "chat.notice.usageLimit": "This {provider} account has reached its usage limit{detail}. Wait for it to reset, or switch this bot to another AI.",
+  "chat.notice.steerUnconfirmed": "Delivery unconfirmed. Check the result before sending this again.",
+  "chat.notice.usageLimit": "Your {provider} usage limit is used up{detail}. This is {provider}'s limit, not your {app} plan. Wait for it to reset, or switch this bot to another AI.",
+  "chat.notice.usageLimitNoPlan": "Your {provider} usage limit is used up{detail}. Wait for it to reset, or switch this bot to another AI.",
   "chat.notice.claudeExtraUsage":
     "Claude refused this turn because this model runs on extra usage for your account, and those credits are used up. Your plan's own usage is not affected: switch this bot to a model your plan includes, or add extra usage in your Claude account.",
-  "chat.notice.claudeLimitResets": "This Claude account has reached its {limit}, which resets {resets}. Until then, {meanwhile}.",
-  "chat.notice.claudeLimitSaid": "This Claude account has reached its {limit} (Claude says: \"{said}\"). For now, {meanwhile}.",
-  "chat.notice.claudeLimit": "This Claude account has reached its {limit}. For now, {meanwhile}.",
+  "chat.notice.claudeLimitResets": "Your Claude {limit} is used up. It resets {resets}. This is Claude's limit, not your {app} plan. For now, {meanwhile}.",
+  "chat.notice.claudeLimitSaid": "Your Claude {limit} is used up (Claude says: \"{said}\"). This is Claude's limit, not your {app} plan. For now, {meanwhile}.",
+  "chat.notice.claudeLimit": "Your Claude {limit} is used up. This is Claude's limit, not your {app} plan. For now, {meanwhile}.",
+  "chat.notice.claudeLimitNoPlanResets": "Your Claude {limit} is used up. It resets {resets}. For now, {meanwhile}.",
+  "chat.notice.claudeLimitNoPlanSaid": "Your Claude {limit} is used up (Claude says: \"{said}\"). For now, {meanwhile}.",
+  "chat.notice.claudeLimitNoPlan": "Your Claude {limit} is used up. For now, {meanwhile}.",
   "chat.notice.part.fiveHourLimit": "5-hour limit",
   "chat.notice.part.weeklyLimit": "weekly limit",
   "chat.notice.part.weeklyOpusLimit": "weekly Opus limit",
@@ -37,12 +43,15 @@ export const CHAT_NOTICE = {
   "chat.notice.part.switchAccount": "switch this bot to another AI or Claude account",
   "chat.notice.webhookHome":
     "I'm back on this computer, so my webhook \"{name}\" has an address here again. Open Automations, choose Copy address on \"{name}\", and paste it into the app that sends to it.",
+  "chat.notice.webhookHomeLocal":
+    "I'm back on this computer, so my webhook \"{name}\" has an address here again, but an outside service such as GitHub or Stripe can't reach it here. For an app on this computer, open Automations, choose Copy address on \"{name}\", and paste it into that app.",
   "chat.notice.acpRestarted": "{provider} was restarted because a session sharing its process ignored Stop",
   "chat.notice.acpStopFailed": "{provider} ignored Stop and its process could not be ended",
   "chat.notice.toolCount": "{provider} refused this turn because this model takes at most {limit} tools and this bot offers more, even with its tool lists trimmed, so nothing ran. Turn off some of this bot's apps or MCP servers, or switch the bot to another model.",
   "chat.notice.toolCountUnknown": "{provider} refused this turn because this model takes at most a limited number of tools and this bot offers more, even with its tool lists trimmed, so nothing ran. Turn off some of this bot's apps or MCP servers, or switch the bot to another model.",
   "chat.notice.imageContent": "{provider} refused this turn as an invalid request because this model reads text only and this conversation carries an image — one attached in chat or read by a tool — so every message fails the same way. Switch this bot to a model that can see images, or start a new conversation.",
   "chat.notice.modelNoRoute": "{provider} can't use the model {model} here, so choose another model for this bot.",
+  "chat.notice.modelRetired": "{provider} has shut down the model {model}, so this bot can't answer with it. {provider} names {replacement} as its replacement. Choose that or another model for this bot.{detail}",
   "chat.notice.modelNoRouteUnnamed": "{provider} can't use this bot's model here, so choose another model for this bot.",
   "chat.notice.goalRetry": "{name}'s turn did not settle ({why}) — retrying once.",
   "chat.notice.part.providerFailed": "provider failed",
@@ -77,6 +86,9 @@ export const CHAT_NOTICE = {
   "chat.notice.phone.denied.location": "Location is not allowed on the phone",
   "chat.notice.phone.denied.home": "Home is not allowed on the phone",
   "chat.notice.phone.denied.messages": "Messages is not allowed on the phone",
+  "chat.notice.phone.denied.alarms": "Alarms is not allowed on the phone",
+  "chat.notice.phone.denied.shortcuts": "Shortcuts is not allowed on the phone",
+  "chat.notice.phone.denied.notifications": "Notifications are not shared from the phone",
   "chat.notice.phone.write.PHONE_CREATE_EVENT": "Create event on {phone}",
   "chat.notice.phone.write.PHONE_UPDATE_EVENT": "Update event on {phone}",
   "chat.notice.phone.write.PHONE_DELETE_EVENT": "Delete event on {phone}",
@@ -91,6 +103,9 @@ export const CHAT_NOTICE = {
   "chat.notice.phone.write.PHONE_RUN_SCENE": "Run scene on {phone}",
   "chat.notice.phone.write.PHONE_SEND_MESSAGE": "Send message on {phone}",
   "chat.notice.phone.write.PHONE_SEND_WHATSAPP": "Send whatsapp on {phone}",
+  "chat.notice.phone.write.PHONE_CREATE_ALARM": "Set alarm on {phone}",
+  "chat.notice.phone.write.PHONE_DELETE_ALARM": "Delete alarm on {phone}",
+  "chat.notice.phone.write.PHONE_RUN_SHORTCUT": "Run shortcut on {phone}",
   "chat.notice.acpEmpty": "{provider} finished without replying.",
   "chat.notice.kimiSignInExpired": "Kimi's sign-in has expired. Sign in again in Settings → AI.",
   "chat.notice.acpEndedAfterTools": "{provider} thought right past the last tool, then finished the turn without a last reply. Ask it to continue or summarize what it did.",
@@ -111,7 +126,7 @@ export const CHAT_NOTICE = {
   "chat.notice.codexUnsupportedMany": "Codex could not run the tools {tools} (\"unsupported call\"): the AI provider sent the call back without the tool's app name, so it never reached the tool. Pick a model for this bot whose provider handles tool calls fully.",
   "chat.notice.codexUnsupportedMore": "Codex could not run the tools {tools} and {count} more (\"unsupported call\"): the AI provider sent the call back without the tool's app name, so it never reached the tool. Pick a model for this bot whose provider handles tool calls fully.",
 
-  "chat.notice.copilotAccountRefused": "GitHub Copilot refused this request for the signed-in account. Check its Copilot plan and premium request allowance, then try again.",
+  "chat.notice.copilotAccountRefused": "GitHub Copilot refused this request for the signed-in account. Check its Copilot plan, premium request allowance and organization policies, then try again.",
   "chat.notice.commandCodeAccountRefused": "Command Code refused this request for the signed-in account. Check its plan and credits on commandcode.ai, then try again.",
   "chat.notice.kiroAccountRefused": "Kiro refused this request for the signed-in account. Check its Kiro plan and credits, then try again.",
   "chat.notice.devinAccountRefused": "Devin refused this request for the signed-in account. Check its Devin plan and credits, then try again.",
@@ -135,6 +150,10 @@ export const CHAT_NOTICE = {
   "chat.notice.waitingReviewElsewhere": "Waiting on your review in @{name}",
   "chat.notice.relayCouldNotContinue": "this conversation could not carry on — {error}",
   "chat.notice.engineSignedOut": "{name} is signed out.",
+  "chat.notice.cloudNotSignedIn": "{name} isn't signed in on My Cloud yet.",
+  "chat.notice.cloudNotSignedInResends": "{name} isn't signed in on My Cloud yet. Once you sign in, your message is sent again by itself.",
+  "chat.notice.teamCloudNotSignedIn": "{name} isn't signed in on {team} yet.",
+  "chat.notice.teamCloudNotSignedInResends": "{name} isn't signed in on {team} yet. Once you sign in, your message is sent again by itself.",
   "chat.notice.engineOwnSignIn": "{name} runs on each person's own Claude subscription here. Sign in with your own Claude account in Settings → AI, or ask an admin to connect a Claude API key.",
   "chat.notice.engineOwnSignInShared": "Team chats can't use a personal Claude plan. Add a Claude API key for the team, or chat with this bot privately.",
   "chat.notice.failoverSignedInAgain": "{engine} is signed in again, so this conversation is back on {engine}.",
@@ -148,6 +167,7 @@ export const CHAT_NOTICE = {
   "chat.notice.backupAlreadyRan": "switched to {name}. Part of your request had already run, so it was not sent again. Send what is still to do.",
   "chat.notice.backupContinuingLimit": "continuing on {name} after hitting the usage limit",
   "chat.notice.backupContinuingSignedOut": "continuing on {name} while {engine} is signed out",
+  "chat.notice.backupAccountRefused": "{from} refused the signed-in account, so {to} took over.",
   "chat.notice.backupCouldNotContinue": "could not continue on {name}: {error}",
   "chat.notice.waitDone.urlContains": "{label}: done. {url} now says “{text}”.",
   "chat.notice.waitDone.urlMissing": "{label}: done. {url} no longer says “{text}”.",
@@ -158,6 +178,8 @@ export const CHAT_NOTICE = {
   "chat.notice.waitDone.processGone": "{label}: done. {process} stopped.",
   "chat.notice.waitDone.botIdle": "{label}: done. {botName} finished.",
   "chat.notice.waitBotGone": "Stopped waiting for {label}: {botName} no longer exists.",
+  "chat.notice.waitDone.threadIdle": "{label}: done. #{title} finished.",
+  "chat.notice.waitThreadGone": "Stopped waiting for {label}: #{title} was archived or deleted, or is out of reach.",
   "chat.notice.waitFollowUpLost": "{label}: its follow-up could not be started, so the work did not run.",
   "chat.notice.waitExpiredOne": "Stopped waiting for {label} after {hours} hour.",
   "chat.notice.waitExpiredMany": "Stopped waiting for {label} after {hours} hours.",
@@ -184,14 +206,37 @@ export const CHAT_NOTICE = {
 
 export type ChatNoticeKey = keyof typeof CHAT_NOTICE;
 
+let product = "MausBot";
+let plan = true;
+
+/** The product's name a notice's `{app}` stands for, once the brand is read. */
+export function setNoticeProduct(name: string): void {
+  product = name;
+}
+
+/** Whether this server is used on a plan of the product's: a Cloud, a hosted workspace or the desktop app. A server its
+ * operator runs has none, so a limit's words never set it apart from one. */
+export function setNoticePlan(has: boolean): void {
+  plan = has;
+}
+
+export const noticePlan = (): boolean => plan;
+
+/** `params` with the product's name, when `key`'s words name it: a client and a phone then word it as the server did. */
+export function productParams<Params extends ServerTextParams>(key: ChatNoticeKey, params?: Params): Params | undefined {
+  return CHAT_NOTICE[key].includes("{app}") && !(params && Object.hasOwn(params, "app")) ? { ...params, app: product } as unknown as Params : params;
+}
+
 export function chatNotice(key: ChatNoticeKey, params?: ServerTextParams): string {
-  const words = params && Object.fromEntries(Object.entries(params).map(([name, value]) =>
+  const named = productParams(key, params);
+  const words = named && Object.fromEntries(Object.entries(named).map(([name, value]) =>
     [name, isReferenceParam(name, value) && Object.hasOwn(CHAT_NOTICE, value) ? CHAT_NOTICE[value as ChatNoticeKey] : value]));
   return formatServerText(CHAT_NOTICE[key], words);
 }
 
 export function noticeLine<Key extends ChatNoticeKey, Params extends ServerTextParams = ServerTextParams>(key: Key, params?: Params) {
-  const safe = params && redactParams(params);
+  const named = productParams(key, params);
+  const safe = named && redactParams(named);
   return { text: chatNotice(key, safe), textCode: key, ...(safe ? { textParams: safe } : {}) };
 }
 
@@ -215,11 +260,13 @@ export function noticeTool<T extends object>(
   params: ServerTextParams | undefined,
   extra: T,
 ): T & { name: string; nameCode: ChatNoticeKey; nameParams?: ServerTextParams } {
-  const safe = params && redactParams(params);
+  const named = productParams(key, params);
+  const safe = named && redactParams(named);
   return { ...extra, name: chatNotice(key, safe), nameCode: key, ...(safe ? { nameParams: safe } : {}) };
 }
 
 export function failedNoticeTool(key: ChatNoticeKey, params?: ServerTextParams): FailedTurnTool {
-  const safe = params && redactParams(params);
+  const named = productParams(key, params);
+  const safe = named && redactParams(named);
   return failedTurnTool(chatNotice(key, safe), { text: { key, ...(safe ? { params: safe } : {}) } });
 }

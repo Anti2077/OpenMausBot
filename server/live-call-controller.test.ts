@@ -124,8 +124,8 @@ describe("LiveCallController lifecycle", () => {
     expect(t.deps.send).toHaveBeenCalledWith(expect.objectContaining({ botId: BOT.botId, threadId: BOT.threadId, text: "Calculate 17 times 23" }));
     t.message({ id: "progress", kind: "activity", tool: { name: "Bash", spoken: "Checked the numbers" } });
     await vi.advanceTimersByTimeAsync(0);
-    expect(codexProgress).toHaveBeenNthCalledWith(1, { kind: "live.codex.progress", callId: result.call.callId, text: `For progress questions only. ${LIVE_COPY.working}` });
-    expect(codexProgress).toHaveBeenNthCalledWith(2, { kind: "live.codex.progress", callId: result.call.callId, text: `For progress questions only. ${LIVE_COPY.progress("Checked the numbers")}` });
+    expect(codexProgress).toHaveBeenNthCalledWith(1, { kind: "live.codex.progress", callId: result.call.callId, text: `For progress questions only. ${LIVE_COPY.working}` }, owner);
+    expect(codexProgress).toHaveBeenNthCalledWith(2, { kind: "live.codex.progress", callId: result.call.callId, text: `For progress questions only. ${LIVE_COPY.progress("Checked the numbers")}` }, owner);
     expect(socket.appends("thinking")).toEqual([]);
     t.message({ id: "approval", kind: "options", card: { title: "Approval needed", subtitle: "echo hello", options: ["Allow", "Deny"], requestId: "r1", tool: "Bash" } });
     await vi.advanceTimersByTimeAsync(0);
@@ -138,6 +138,47 @@ describe("LiveCallController lifecycle", () => {
     expect(socket.sent.at(-1)).toMatchObject({ type: "session.close" });
     expect(socket.readyState).toBe(3);
     expect(t.controller.current()).toBeNull();
+  });
+
+  it("starts a Codex call in the chosen Codex voice, or the bot's own, and keeps Juniper when none is set", async () => {
+    const socket = new FakeSocket("", "");
+    socket.open();
+    const chosen = setup({
+      settings: () => ({ provider: "codex", key: "", endpoint: CODEX_ENDPOINT, voice: "marin", codexVoice: "sol", readTypedReplies: true, idleMinutes: 5 }),
+      codexRefusal: () => null,
+      createSession: vi.fn(async () => ({ sessionId: "codex-session", sdp: "answer-sdp", socket })),
+      openSocket: vi.fn(),
+    });
+    const started = await chosen.controller.start({ auth: owner, ...BOT, client: "desktop", sdp: "offer-sdp" });
+    expect(chosen.deps.createSession).toHaveBeenCalledWith(expect.objectContaining({ voice: "sol" }));
+    expect(started.call.voice).toBe("sol");
+    await chosen.controller.shutdown();
+
+    const ownSocket = new FakeSocket("", "");
+    ownSocket.open();
+    const own = setup({
+      settings: () => ({ provider: "codex", key: "", endpoint: CODEX_ENDPOINT, voice: "cedar", codexVoice: "sol", readTypedReplies: true, idleMinutes: 5 }),
+      botVoice: () => "cove",
+      codexRefusal: () => null,
+      createSession: vi.fn(async () => ({ sessionId: "codex-own", sdp: "answer-sdp", socket: ownSocket })),
+      openSocket: vi.fn(),
+    });
+    await own.controller.start({ auth: owner, ...BOT, client: "desktop", sdp: "offer-sdp" });
+    expect(own.deps.createSession).toHaveBeenCalledWith(expect.objectContaining({ voice: "cove" }));
+    await own.controller.shutdown();
+
+    const gptSocket = new FakeSocket("", "");
+    gptSocket.open();
+    const gpt = setup({
+      settings: () => ({ provider: "codex", key: "", endpoint: CODEX_ENDPOINT, voice: "marin", readTypedReplies: true, idleMinutes: 5 }),
+      botVoice: () => "cedar",
+      codexRefusal: () => null,
+      createSession: vi.fn(async () => ({ sessionId: "codex-gpt", sdp: "answer-sdp", socket: gptSocket })),
+      openSocket: vi.fn(),
+    });
+    await gpt.controller.start({ auth: owner, ...BOT, client: "desktop", sdp: "offer-sdp" });
+    expect(gpt.deps.createSession).toHaveBeenCalledWith(expect.objectContaining({ voice: "juniper" }));
+    await gpt.controller.shutdown();
   });
 
   it("speaks in the called bot's own Live voice; a bot without one keeps the app's", async () => {
@@ -1234,6 +1275,18 @@ describe("LiveCallController relay", () => {
     ]);
   });
 
+  it("announces an unconfirmed spoken follow-up once, only in the call that sent it", async () => {
+    const t = await live();
+    const line = { id: "u1", role: "user", via: "call", callId: t.controller.current()!.callId, steered: true, steerUnconfirmed: true } as const;
+    t.message({ ...line, id: "other", callId: "earlier" });
+    t.message({ ...line, id: "typed", via: undefined });
+    t.message({ ...line, id: "confirmed", steerUnconfirmed: undefined });
+    t.message(line);
+    t.patch(line);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.socket().appends("commentary")).toEqual([expect.objectContaining({ content: expect.stringContaining("Delivery unconfirmed") })]);
+  });
+
   it("gives the next call an id of its own", async () => {
     const t = await live();
     const first = t.controller.current()!.callId;
@@ -1922,6 +1975,7 @@ describe("LiveCallController relay", () => {
       expect(said[0]).toContain("Gmail");
       expect(said[0]).toContain("in the chat");
       t.message({ id: "k2", kind: "connector", connector: { ...connector, label: "Slack", status: "connected" } });
+      t.message({ id: "k3", kind: "connector", connector: { ...connector, label: "GitHub", signedOut: true } });
       await vi.advanceTimersByTimeAsync(0);
       expect(t.socket().appends("instructions")).toHaveLength(1);
     });
@@ -2107,7 +2161,7 @@ describe("LiveCallController record", () => {
     flushLaterSaves();
     const row = new Store(selection).messagesFor(bot.threadId).find((message) => message.kind === "call");
     expect(row?.call?.spoken).toEqual([{ at: expect.any(Number), text: `Your code is ${HELD_SECRET_MASK}.` }]);
-    expect(JSON.stringify(row?.call?.spoken)).not.toContain("7319");
+    expect(row?.call?.spoken?.map((line) => line.text).join(" ")).not.toContain("7319");
   });
 
   it("leaves a credential shape whole until the record is redacted, so a key split across deltas is masked in full", async () => {

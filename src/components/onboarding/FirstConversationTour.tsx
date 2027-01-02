@@ -22,6 +22,8 @@ export function FirstConversationTour({ quiet = false }: { quiet?: boolean }) {
     config: s.config,
     welcomeOpen: s.welcomeOpen,
     tourOpen: s.tourOpen,
+    // The chat it points into is covered.
+    skillsOpen: Boolean(s.skillsFinder),
     bot: s.bots.find((b) => b.id === s.selectedId) ?? null,
   }), sameFields);
   const dispatch = useStoreDispatch();
@@ -49,6 +51,7 @@ export function FirstConversationTour({ quiet = false }: { quiet?: boolean }) {
     !state.welcomeOpen &&
     Boolean(record?.completedAt) &&
     !state.tourOpen &&
+    !state.skillsOpen &&
     !welcomeDue(state.config, { remoteClient, legacyDone: emailGateDone() }) &&
     !tourComplete(seen);
 
@@ -59,7 +62,7 @@ export function FirstConversationTour({ quiet = false }: { quiet?: boolean }) {
       bot?.messages.some((m) => m.kind === "options" && m.card?.requestId && m.card.tool && !m.card.answered && !m.card.dismissed),
     ),
     connectorVisible: Boolean(
-      bot?.messages.some((m) => m.kind === "connector" && m.connector && !m.connector.dismissed && m.connector.status !== "connected"),
+      bot?.messages.some((m) => m.kind === "connector" && m.connector && !m.connector.signedOut && !m.connector.dismissed && m.connector.status !== "connected"),
     ),
   };
 

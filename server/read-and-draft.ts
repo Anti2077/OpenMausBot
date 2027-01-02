@@ -29,6 +29,9 @@ export const READ_AND_DRAFT_PARTS: ReadonlySet<string> = new Set(["user-profile"
  * by call) and the engine's hooks. */
 export const READ_AND_DRAFT_TOOLS: ReadonlySet<string> = new Set(["agents", "composio", "hooks"]);
 
+/** Every tool outside the allowlist must reach the server's request handler. */
+export const isReadAndDraftEngine = (driverKind: string | undefined): boolean => driverKind === "claudeAgent";
+
 export const READ_AND_DRAFT_REFUSAL = "This work reads and drafts only: OpenMausBot refused this. Do not try another way.";
 const RULE = "read-and-draft";
 
@@ -78,7 +81,7 @@ export interface ReadAndDraftDeps {
   adapter(instanceId: string): Adapter | undefined;
   stale(event: RequestOpened): boolean;
   decide(row: Omit<DecisionRow, "at">): void;
-  release(threadId: string): void;
+  release(threadId: string, requestId: string | undefined): void;
   /** The run holding these checked items may draft a reply in this thread, to this address. */
   mayDraft(checkKey: string, threadId: string, to: string | undefined): boolean;
   drafted(checkKey: string, threadId: string): void;
@@ -181,7 +184,7 @@ export function createReadAndDraft(deps: ReadAndDraftDeps) {
       } catch {
         if (event.turnId && !deps.stale(event)) await adapter?.interruptTurn(event.threadId, event.turnId).catch(() => {});
       }
-      if (!deps.stale(event)) deps.release(event.threadId);
+      if (!deps.stale(event)) deps.release(event.threadId, event.requestId);
     })().catch(() => console.error("[read-and-draft] Could not refuse a request."));
     return true;
   }
@@ -211,5 +214,3 @@ export function createReadAndDraft(deps: ReadAndDraftDeps) {
 
   return { confines, answers, refusesRoute, refusesConnectorCall };
 }
-
-export type ReadAndDraft = ReturnType<typeof createReadAndDraft>;

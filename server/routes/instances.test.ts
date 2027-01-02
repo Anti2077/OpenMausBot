@@ -19,6 +19,7 @@ import { requiredScope, resolveRequestAuth, serviceAllowed, type RequestAuth } f
 import { SessionRegistry } from "../sessions.ts";
 import { makeFakeDriver } from "../testing/fake-driver.ts";
 import { appUpdateLock } from "../cli-updates.ts";
+import { officialModels } from "../agent-endpoint-models.ts";
 import { createInstanceRoutes, type InstanceRouteDeps } from "./instances.ts";
 import { dispatchRoutes } from "./table.ts";
 
@@ -54,7 +55,8 @@ async function serve(extra: Partial<InstanceRouteDeps> = {}, authFor: RequestAut
     describeInstances: () => registry.describe({ reuse: { ms: ENGINE_LIST_REUSE_MS, changed: () => {} } }),
     threadBusy: () => false,
     botForThread: () => null,
-    activeGroupTurnForBot: () => null,
+    groupTurnsForBot: () => [],
+    runningInstanceId: () => undefined,
     ...extra,
   } as unknown as InstanceRouteDeps;
   const routes = [createInstanceRoutes(deps)];
@@ -126,6 +128,20 @@ describe("browser sign-in from a paired phone", () => {
   const start = (base: string, headers: Record<string, string> = {}) =>
     fetch(`${base}/api/instances/a/auth/start`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: "{}" });
 
+  it("explains the separately billed workspace option for Vibe without starting a browser", async () => {
+    const { base, registry } = await serve();
+    const startAuthentication = vi.fn();
+    Object.assign(registry.get("a")!, { driverKind: "mistralVibeAgent", authenticationMethod: "browser", startAuthentication });
+
+    const refused = await start(base, phoneHeaders);
+    expect(refused.status).toBe(403);
+    const { error } = await refused.json() as { error: string };
+    expect(error).toContain("Mistral Vibe");
+    expect(error).toContain("workspace");
+    expect(error).toContain("billed separately");
+    expect(startAuthentication).not.toHaveBeenCalled();
+  });
+
   it("is refused with the instruction to use the computer, while a code sign-in and the desktop itself are not", async () => {
     const phone: RequestAuth = { kind: "loopback", scopes: ["admin", "client"], companionDevice: "phone-1" };
     const onPhone = await serve({}, phone);
@@ -155,6 +171,19 @@ describe("browser sign-in from a paired phone", () => {
     // The standalone companion has no desktop token: its phone is plain loopback carrying only the companion's mark.
     expect((await start(desktop.base, phoneHeaders)).status).toBe(403);
     expect((await start(desktop.base)).status).toBe(200);
+  });
+
+  it("lets an authorized phone start URL device pairing and still refuses local-callback browser sign-in", async () => {
+    const phone: RequestAuth = { kind: "loopback", scopes: ["admin", "client"], companionDevice: "phone-1" };
+    const onPhone = await serve({}, phone);
+    const instance = onPhone.registry.get("a") as { authenticationMethod?: string };
+    instance.authenticationMethod = "browser-url";
+    expect((await start(onPhone.base)).status).toBe(200);
+
+    const member: RequestAuth = { kind: "session", scopes: ["client"], session: { id: "s-member" } } as unknown as RequestAuth;
+    const asMember = await serve({}, member);
+    (asMember.registry.get("a") as { authenticationMethod?: string }).authenticationMethod = "browser-url";
+    expect((await start(asMember.base, phoneHeaders)).status).toBe(403);
   });
 });
 
@@ -249,7 +278,8 @@ describe("installing an engine's own build from Settings", () => {
       persistProviderInstance: async (instanceId: string, instances: unknown) => { persisted.push({ instanceId, instances }); },
       threadBusy: () => false,
       botForThread: () => null,
-      activeGroupTurnForBot: () => null,
+      groupTurnsForBot: () => [],
+    runningInstanceId: () => undefined,
     } as unknown as InstanceRouteDeps;
     const routes = [createInstanceRoutes(deps)];
     const server = createServer(async (req, res) => {
@@ -805,7 +835,7 @@ describe("a pasted Claude sign-in code", () => {
     expect(failed.body.auth.output).not.toContain("OAuth error: Invalid code");
     await send("GET", "/api/instances");
 
-    flushNativeLogs();
+    await flushNativeLogs();
     const files = [...filesUnder(root), ...filesUnder(DATA_DIR)];
     expect(files.some((file) => file.endsWith("sign-in-trace.json"))).toBe(true);
     const everything = [...answers, JSON.stringify(events), JSON.stringify(said), ...files.map((file) => readFileSync(file).toString("latin1"))].join("\n");
@@ -823,6 +853,15 @@ describe("an install's progress", () => {
     expect(antigravity.status).toBe(200);
     expect(antigravity.headers.get("cache-control")).toBe("no-store");
     expect(await antigravity.json()).toEqual({ installing: false });
+  });
+
+  it("answers for an engine the app installs as its own build", async () => {
+    const { base, fake } = await serve();
+    Object.assign(fake.driver, { install: { standalone: { name: "Fake", engine: "fake-progress", version: "1.0.0", hosts: [], assets: {} } } });
+    const response = await fetch(`${base}/api/instances/a/install`);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(await response.json()).toEqual({ installing: false });
   });
 });
 
@@ -868,5 +907,178 @@ describe("a CLI path the bots' sandbox cannot see", () => {
     expect(persisted.at(-1)).toMatchObject({ a: { driver: "fake", config: { cli: join(DATA_DIR, "tools", "standalone", "grok", "grok") } } });
     await call("PATCH", "/api/instances/a", { cli: "" });
     expect(persisted.at(-1)).toMatchObject({ a: { driver: "fake" } });
+  });
+});
+
+describe("refresh-models for an official endpoint spelling", () => {
+  it.each([true, false])("reloads an unchanged catalog only for a missing instance (live=%s)", async (live) => {
+    let loaded = live;
+    const persistProviderInstance = vi.fn(async () => { loaded = true; });
+    const { call } = await serve({
+      cfg: { instances: { a: { driver: "claudeAgent", config: { endpointModels: officialModels(false) }, environment: { ANTHROPIC_BASE_URL: "https://api.anthropic.com/", ANTHROPIC_API_KEY: "fixture-secret" } } } } as unknown as AppConfig,
+      registry: {
+        get: () => loaded ? { instanceId: "a" } : undefined,
+        refreshModels: async () => loaded,
+      } as unknown as InstanceRouteDeps["registry"],
+      persistProviderInstance,
+    });
+    await call("POST", "/api/instances/a/refresh-models", {});
+    expect(persistProviderInstance).toHaveBeenCalledTimes(live ? 0 : 1);
+  });
+
+  it.each([true, false])("restores the standard catalog over a stored list (Codex=%s)", async (codex) => {
+    const persisted: any[] = [];
+    const entry = codex
+      ? { driver: "codex", config: { endpoint: { url: "https://api.openai.com/v1/", models: ["old"] } }, environment: { OPENMAUSBOT_CODEX_API_KEY: "fixture-secret" } }
+      : { driver: "claudeAgent", config: { endpointModels: ["old"] }, environment: { ANTHROPIC_BASE_URL: "https://api.anthropic.com/", ANTHROPIC_API_KEY: "fixture-secret" } };
+    const { call } = await serve({
+      cfg: { instances: { a: entry } } as unknown as AppConfig,
+      registry: {
+        get: () => undefined,
+        refreshModels: async () => true,
+        installRuntime: async () => false,
+        cliTarget: () => undefined,
+        forgetSnapshots: () => {},
+        onWrongCli: () => {},
+      } as unknown as InstanceRouteDeps["registry"],
+      persistProviderInstance: async (_id: string, instances: unknown) => { persisted.push(structuredClone(instances)); },
+    });
+    await call("POST", "/api/instances/a/refresh-models", {});
+    expect(persisted).toHaveLength(1);
+    const models = codex ? persisted[0].a.config.endpoint.models : persisted[0].a.config.endpointModels;
+    expect(models).toEqual(officialModels(codex));
+    expect(models).not.toContain("old");
+  });
+
+  it.each([true, false])("refuses while a turn runs on the endpoint (Codex=%s)", async (codex) => {
+    const persisted: any[] = [];
+    const refreshModels = vi.fn(async () => true);
+    const entry = codex
+      ? { driver: "codex", config: { endpoint: { url: "https://api.openai.com/v1/", models: ["old"] } }, environment: { OPENMAUSBOT_CODEX_API_KEY: "fixture-secret" } }
+      : { driver: "claudeAgent", config: { endpointModels: ["old"] }, environment: { ANTHROPIC_BASE_URL: "https://api.anthropic.com/", ANTHROPIC_API_KEY: "fixture-secret" } };
+    const { base } = await serve({
+      cfg: { instances: { a: entry } } as unknown as AppConfig,
+      store: {
+        bots: [{ id: "b", name: "B", busy: true, modelSelection: { instanceId: "a", model: "old" } }],
+        tasks: () => [],
+      } as unknown as InstanceRouteDeps["store"],
+      registry: {
+        get: () => undefined,
+        refreshModels,
+        installRuntime: async () => false,
+        cliTarget: () => undefined,
+        forgetSnapshots: () => {},
+        onWrongCli: () => {},
+      } as unknown as InstanceRouteDeps["registry"],
+      persistProviderInstance: async (_id: string, instances: unknown) => { persisted.push(structuredClone(instances)); },
+    });
+    const response = await fetch(`${base}/api/instances/a/refresh-models`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: "{}",
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: expect.stringContaining("Wait for bots using this endpoint to finish") });
+    expect(persisted).toHaveLength(0);
+    expect(refreshModels).not.toHaveBeenCalled();
+  });
+
+  it.each(["room backup", "image route"])("refuses while a turn runs on the endpoint through the %s", async (route) => {
+    const persisted: any[] = [];
+    const refreshModels = vi.fn(async () => true);
+    const room = route === "room backup";
+    const { base } = await serve({
+      cfg: { instances: { a: { driver: "codex", config: { endpoint: { url: "https://api.openai.com/v1/", models: ["old"] } }, environment: { OPENMAUSBOT_CODEX_API_KEY: "fixture-secret" } } } } as unknown as AppConfig,
+      store: {
+        bots: [{ id: "b", name: "B", busy: true, modelSelection: { instanceId: "primary", model: "m" } }],
+        tasks: () => room ? [] : [{ threadId: "t1" }],
+      } as unknown as InstanceRouteDeps["store"],
+      threadBusy: () => !room,
+      botForThread: () => ({ modelSelection: { instanceId: "primary", model: "m" } }),
+      groupTurnsForBot: () => room ? [{ threadId: "room" }] : [],
+      runningInstanceId: () => "a",
+      registry: {
+        get: () => undefined,
+        refreshModels,
+        installRuntime: async () => false,
+        cliTarget: () => undefined,
+        forgetSnapshots: () => {},
+        onWrongCli: () => {},
+      } as unknown as InstanceRouteDeps["registry"],
+      persistProviderInstance: async (_id: string, instances: unknown) => { persisted.push(structuredClone(instances)); },
+    });
+    const response = await fetch(`${base}/api/instances/a/refresh-models`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: "{}",
+    });
+    expect(response.status).toBe(409);
+    expect(persisted).toHaveLength(0);
+    expect(refreshModels).not.toHaveBeenCalled();
+  });
+
+  it("restores the previous list when the refreshed endpoint cannot restart", async () => {
+    const persisted: any[] = [];
+    const refreshModels = vi.fn(async () => true);
+    const get = vi.fn()
+      .mockReturnValueOnce({ instanceId: "a" })
+      .mockReturnValueOnce(null)
+      .mockReturnValue({ instanceId: "a" });
+    const { base } = await serve({
+      cfg: { instances: { a: { driver: "codex", config: { endpoint: { url: "https://api.openai.com/v1/", models: ["old"] } }, environment: { OPENMAUSBOT_CODEX_API_KEY: "fixture-secret" } } } } as unknown as AppConfig,
+      registry: {
+        get,
+        refreshModels,
+        installRuntime: async () => false,
+        cliTarget: () => undefined,
+        forgetSnapshots: () => {},
+        onWrongCli: () => {},
+      } as unknown as InstanceRouteDeps["registry"],
+      persistProviderInstance: async (_id: string, instances: unknown) => { persisted.push(structuredClone(instances)); },
+    });
+    const response = await fetch(`${base}/api/instances/a/refresh-models`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: "{}",
+    });
+    expect(response.status).toBe(500);
+    expect(await response.json()).toMatchObject({ error: expect.stringContaining("previous model list was restored") });
+    expect(persisted).toHaveLength(2);
+    expect(persisted[0].a.config.endpoint.models).toEqual(officialModels(true));
+    expect(persisted[1].a.config.endpoint.models).toEqual(["old"]);
+    expect(refreshModels).not.toHaveBeenCalled();
+  });
+
+  it.each(["restore write fails", "restored endpoint still cannot restart"])("says so when %s after a failed refresh restart", async (mode) => {
+    const persisted: any[] = [];
+    const refreshModels = vi.fn(async () => true);
+    const get = vi.fn()
+      .mockReturnValueOnce({ instanceId: "a" })
+      .mockReturnValue(null);
+    let saves = 0;
+    const { base } = await serve({
+      cfg: { instances: { a: { driver: "codex", config: { endpoint: { url: "https://api.openai.com/v1/", models: ["old"] } }, environment: { OPENMAUSBOT_CODEX_API_KEY: "fixture-secret" } } } } as unknown as AppConfig,
+      registry: {
+        get,
+        refreshModels,
+        installRuntime: async () => false,
+        cliTarget: () => undefined,
+        forgetSnapshots: () => {},
+        onWrongCli: () => {},
+      } as unknown as InstanceRouteDeps["registry"],
+      persistProviderInstance: async (_id: string, instances: unknown) => {
+        saves += 1;
+        if (mode === "restore write fails" && saves === 2) throw new Error("disk full");
+        persisted.push(structuredClone(instances));
+      },
+    });
+    const response = await fetch(`${base}/api/instances/a/refresh-models`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: "{}",
+    });
+    expect(response.status).toBe(500);
+    const body = await response.json();
+    if (mode === "restore write fails") {
+      expect(body).toMatchObject({ error: expect.stringContaining("restoring its previous model list failed too") });
+      expect(persisted).toHaveLength(1);
+    } else {
+      expect(body).toMatchObject({ error: expect.stringContaining("still could not restart") });
+      expect(persisted).toHaveLength(2);
+      expect(persisted[1].a.config.endpoint.models).toEqual(["old"]);
+    }
+    expect(refreshModels).not.toHaveBeenCalled();
   });
 });

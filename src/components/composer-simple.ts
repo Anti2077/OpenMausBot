@@ -23,7 +23,7 @@ export function slotColors(color: Bot["color"] | undefined, room: boolean): { fi
   return { fill: tone.fill, ink: tone.ink, button: { className: BOT_BUTTON, style: botButtonStyle(own) } };
 }
 
-export function composerPlaceholder({ simple, approval, attaching, listening, replying, busy, canSteer, queued, busyName, sendLabel, group, members, jevOn, goal, botName, setupHint, startsThread = false, welcome = false }: {
+export function composerPlaceholder({ simple, approval, attaching, listening, replying, busy, canSteer, landsMidTurn = canSteer, queued, busyName, sendLabel, group, members, jevOn, goal, botName, setupHint, startsThread = false, welcome = false, short = false }: {
   simple: boolean;
   approval: boolean;
   attaching: boolean;
@@ -31,6 +31,7 @@ export function composerPlaceholder({ simple, approval, attaching, listening, re
   replying: boolean;
   busy: boolean;
   canSteer: boolean;
+  landsMidTurn?: boolean;
   queued: boolean;
   busyName: string;
   sendLabel: string;
@@ -44,25 +45,36 @@ export function composerPlaceholder({ simple, approval, attaching, listening, re
   startsThread?: boolean;
   /** An empty chat's welcome, where the box invites any request. */
   welcome?: boolean;
+  /** A box that keeps one short line at every width. */
+  short?: boolean;
 }): string {
-  if (approval) return t("composer.placeholder.approval");
+  if (approval) return t(short ? "composer.placeholder.approvalFirst" : "composer.placeholder.approval");
   if (attaching) return t("composer.placeholder.attaching");
   if (listening) return t("composer.placeholder.listening");
-  if (replying && !busy) return t("composer.placeholder.reply");
-  if (startsThread && group && !goal) return t("composer.placeholder.newThread", { name: groupDisplayName(group) });
+  if (replying && (!busy || short)) return t("composer.placeholder.reply");
+  if (group && !group.dm && group.memberIds.length === 0) {
+    return t(startsThread ? "composer.placeholder.newThread" : "composer.placeholder.bot", { name: groupDisplayName(group) });
+  }
+  if (startsThread && group && !goal) {
+    if (!group.dm && effectiveDefaultResponder(group, members).kind === "mentions") return t("composer.placeholder.quietThread");
+    return t("composer.placeholder.newThread", { name: groupDisplayName(group) });
+  }
   if (simple) {
     if (!busy && goal) return group ? t("composer.placeholder.goal", { name: groupDisplayName(group) }) : t("composer.placeholder.goalSolo", { name: botName });
     if (!busy && !group && setupHint) return setupHint;
-    if (group && !group.dm && effectiveDefaultResponder(group, members).kind === "mentions") {
+    if (!short && group && !group.dm && effectiveDefaultResponder(group, members).kind === "mentions") {
       return t("composer.placeholder.group", { name: groupDisplayName(group), hint: t("composer.hint.mentions") });
     }
     if (welcome && !group) return t("composer.placeholder.ask", { name: botName });
     return t("composer.placeholder.bot", { name: group ? groupDisplayName(group) : botName });
   }
-  if (busy && canSteer) {
+  if (busy && canSteer && landsMidTurn) {
     return queued
       ? t("composer.placeholder.steerQueued", { name: busyName, key: sendLabel })
       : t("composer.placeholder.steer", { name: busyName, key: sendLabel });
+  }
+  if (busy && canSteer) {
+    return t("composer.placeholder.modify", { name: busyName, key: sendLabel });
   }
   if (busy) {
     return group
@@ -78,10 +90,14 @@ export function composerPlaceholder({ simple, approval, attaching, listening, re
 }
 
 /** The round Send button's name: what pressing it does now. Simple mode says it in the bot's terms. */
-export function sendLabels({ simple, busy, canSteer, name, sendLabel }: { simple: boolean; busy: boolean; canSteer: boolean; name: string; sendLabel: string }): { label: string; title: string } {
-  if (busy && canSteer) {
+export function sendLabels({ simple, busy, canSteer, landsMidTurn = canSteer, name, sendLabel }: { simple: boolean; busy: boolean; canSteer: boolean; landsMidTurn?: boolean; name: string; sendLabel: string }): { label: string; title: string } {
+  if (busy && canSteer && landsMidTurn) {
     const steer = simple ? t("composer.send.steerSimple", { name }) : t("composer.send.steer");
     return { label: steer, title: steer };
+  }
+  if (busy && canSteer) {
+    const modify = simple ? t("composer.send.modifySimple", { name }) : t("composer.send.modify");
+    return { label: modify, title: modify };
   }
   if (busy) {
     return simple

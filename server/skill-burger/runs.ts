@@ -7,14 +7,15 @@ import { z } from "zod";
 import { RUN_STEP_MARK } from "../../shared/skill-burger/layers.ts";
 import type { WorkflowStep } from "../../shared/skill-burger/format.ts";
 import { PASS, type RouteHandler } from "../routes/table.ts";
-import { applyEdit, editSchema, editUndo } from "./edit.ts";
+import { applyEdit, createEditUndo, editSchema } from "./edit.ts";
 import { createExecutors, type ExecutorContext } from "./executors.ts";
 import { createRunHistory } from "./history.ts";
 import { createRunStates } from "./run-state.ts";
 import { resumeRun, startRun, type RunDeps, type RunEnvelope, type StepExecutors, type StepResult } from "./runner.ts";
 import { createScriptBurgers, type ScriptTurn } from "./script/burger.ts";
 import { createScriptRuns } from "./script/state.ts";
-import { findWorkflowSkill, replaceWorkflowSkill } from "./store.ts";
+import { skillsLibraryRoot } from "../skill-library.ts";
+import { findWorkflowSkill, replaceWorkflowSkill, workflowSkillListed } from "./store.ts";
 import { burgerTurn, type BurgerHostDeps, type CallingTurn } from "./turn-host.ts";
 
 export const RUN_PATH = "/api/internal/skill-burgers/run";
@@ -98,6 +99,7 @@ export function createSkillBurgerRuns(deps: {
   const scriptRuns = createScriptRuns(join(deps.dataDir, "skill-burger-scripts"));
   const scripts = createScriptBurgers(scriptRuns);
   const history = createRunHistory(join(deps.dataDir, "skill-burger-runs"));
+  const editUndo = createEditUndo(deps.root ?? skillsLibraryRoot());
   const open = new Map<string, Set<string>>();
   const runDeps = (turn: BurgerTurn, signal: AbortSignal): RunDeps => ({
     exec: deps.executors?.(turn) ?? createExecutors({ botId: turn.botId, cwd: turn.cwd, internal: turn.internal, ...(turn.connected ? { connected: turn.connected } : {}), ...(turn.desk ? { desk: turn.desk } : {}) }),
@@ -159,7 +161,12 @@ export function createSkillBurgerRuns(deps: {
         return json(res, 200, finished(turn, run.name, await scripts.resume(run, parsed.data.response, scriptTurn(turn, controller.signal))));
       }
       const state = states.take(parsed.data.run, turn.botId);
-      if (!state) return json(res, 404, { error: "That run can't be resumed: it finished, was resumed already, or is more than a day old." });
+      if (!state) return json(res, 404, { error: "That run can't be resumed: it finished, was resumed already, or is too old (a day, or a week when it stopped at a failed step)." });
+      if (!findWorkflowSkill(turn.botId, state.name, deps.root)) {
+        if (workflowSkillListed(turn.botId, state.name, deps.root) === false) return json(res, 404, { error: `No Skill Burger named "${state.name}" here any more, so this run has ended.` });
+        states.save(state);
+        return json(res, 422, { error: `The Skill Burger "${state.name}" couldn't be read just now. The run still waits: resume it again once that is fixed.` });
+      }
       return json(res, 200, finished(turn, state.name, await resumeRun({ ...state, threadId: turn.threadId }, parsed.data.response, runDeps(turn, controller.signal))));
     }
     if (path === UNDO_PATH) {
@@ -203,4 +210,3 @@ export function createSkillBurgerRuns(deps: {
 
   return { internalRoutes, routesFor, history, waitingNote };
 }
-export type SkillBurgerRuns = ReturnType<typeof createSkillBurgerRuns>;

@@ -13,7 +13,7 @@ const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
 /** A board in a temp folder, two rooms, and fake bots whose turns run until `end` is called. */
-function harness(options: { bots?: string[]; on?: boolean } = {}) {
+function harness(options: { reviewReminders?:(now:number,send:boolean)=>number|null; bots?: string[]; on?: boolean } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "omb-board-dispatch-"));
   dirs.push(dir);
   const h = {
@@ -34,7 +34,7 @@ function harness(options: { bots?: string[]; on?: boolean } = {}) {
     roomBots: (groupId) => h.rooms.get(groupId)?.bots ?? null,
   });
   const dispatcher = createBoardDispatcher({
-    board, on: () => h.on, now: () => h.clock, log: () => {},
+    board, reviewReminders:options.reviewReminders, on: () => h.on, now: () => h.clock, log: () => {},
     roomBots: (groupId) => h.rooms.get(groupId)?.bots ?? null,
     departmentOf: (botId) => ({ quill: "Marketing", echo: "Marketing", forge: "Engineering" } as Record<string, string>)[botId] ?? "",
     botFree: (botId) => ![...h.running.values()].includes(botId),
@@ -66,6 +66,21 @@ function harness(options: { bots?: string[]; on?: boolean } = {}) {
 }
 
 describe("board dispatcher", () => {
+  it("wakes for a review when no bot has work, sends only on the live tick", async()=>{
+    const due=T0+BOARD_QUIET_MS+100;
+    let sent=0;
+    const {dispatcher,after,h}=harness({reviewReminders:(now,send)=>{
+      if(now>=due && send) sent++;
+      return sent ? null : due;
+    }});
+    expect(dispatcher.nextDueAt()).toBe(due);
+    after(due-h.clock);
+    expect(dispatcher.nextDueAt()).toBe(due);
+    expect(sent).toBe(0);
+    await dispatcher.tick();
+    expect(sent).toBe(1);
+    expect(dispatcher.nextDueAt()).toBeNull();
+  });
   it("starts nothing in the first two minutes after the server starts, then the oldest ready item", async () => {
     const { h, dispatcher, add, after, state } = harness();
     const first = add("Draft the post");
@@ -139,7 +154,7 @@ describe("board dispatcher", () => {
     expect(dispatcher.nextDueAt()).toBeNull();
   });
 
-  it("pauses everything at a spend cap until it lifts, counting no attempt", async () => {
+  it("pauses everything at a spend cap until it resets, counting no attempt", async () => {
     const { h, dispatcher, add, pastQuiet, after, state } = harness();
     const item = add("Report");
     pastQuiet();
@@ -148,13 +163,42 @@ describe("board dispatcher", () => {
     expect(h.started).toEqual([]);
     expect(state(item.threadId)).toMatchObject({ state: "ready", attempts: 0 });
     expect(dispatcher.nextDueAt()).toBe(h.cap.resetsAt);
-    h.cap = null;
     after(60_000);
     await dispatcher.tick();
-    expect(h.started, "still paused until the cap's reset time").toEqual([]);
+    expect(h.started, "still capped").toEqual([]);
+    h.cap = null;
     after(3_600_000);
     await dispatcher.tick();
     expect(state(item.threadId)).toMatchObject({ state: "working", attempts: 1 });
+  });
+
+  it("starts the waiting work at its next look once the cap is raised, without waiting for the reset", async () => {
+    const { h, dispatcher, add, pastQuiet, after, state } = harness();
+    const item = add("Report");
+    pastQuiet();
+    h.cap = { resetsAt: h.clock + 30 * 86_400_000 };
+    await dispatcher.tick();
+    h.cap = null;
+    after(1_000);
+    await dispatcher.tick();
+    expect(state(item.threadId)).toMatchObject({ state: "working", attempts: 1 });
+    expect(dispatcher.nextDueAt(), "no reset to wake up for any more").toBeNull();
+  });
+
+  it("looks again as soon as a raised cap pokes it, not at the reset weeks away", async () => {
+    const { h, dispatcher, add, pastQuiet, state } = harness();
+    const item = add("Report");
+    pastQuiet();
+    h.cap = { resetsAt: h.clock + 30 * 86_400_000 };
+    dispatcher.start();
+    try {
+      await expect.poll(() => dispatcher.nextDueAt()).toBe(h.cap.resetsAt);
+      h.cap = null;
+      dispatcher.poke();
+      await expect.poll(() => state(item.threadId)).toMatchObject({ state: "working", attempts: 1 });
+    } finally {
+      dispatcher.stop();
+    }
   });
 
   it("passes over a bot with no model for ten minutes", async () => {

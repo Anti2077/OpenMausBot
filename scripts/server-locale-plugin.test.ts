@@ -9,7 +9,8 @@ const SERVER_LINES = fileURLToPath(new URL("../server/server-line-packs.ts", imp
 
 describe("the server's bundle of the language packs", () => {
   it("keeps only the lines the server writes", () => {
-    expect(serverLinesOnly({ "server.reports.sent": "Sent", "chat.turnStopped": "Stopped", "serverish.key": "x" })).toEqual({ "server.reports.sent": "Sent" });
+    expect(serverLinesOnly({ "server.reports.sent": "Sent", "chat.turnStopped": "Stopped", "serverish.key": "x", "suggestion.card.continue": "Continue", "suggestion.level.more": "More", "watch.card.sent": "Sent", "watch.other": "x" }))
+      .toEqual({ "server.reports.sent": "Sent", "suggestion.card.continue": "Continue", "watch.card.sent": "Sent" });
   });
 
   it("carries every language's server lines and none of the app's screens", async () => {
@@ -18,7 +19,8 @@ describe("the server's bundle of the language packs", () => {
     expect(code).toContain("An das MausBot-Team gesendet");
     expect(code).toContain("Sent to the MausBot team");
     expect(code).not.toContain("notice.openFailed");
-    // About 55 KB of server lines per language (up to 19 packs plus English); every screen of one pack alone is over 1 MB.
-    expect(code.length).toBeLessThan(1_200_000);
+    // About 70 KB of server lines per language (20 packs plus English), 1.51 MB in all. A pack that leaked in whole adds
+    // 0.4 MB (German's screens) to 1 MB (English's), so it still goes past this.
+    expect(code.length).toBeLessThan(1_600_000);
   });
 });

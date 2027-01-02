@@ -1,4 +1,7 @@
-import { useEffect, useRef, type RefObject } from "react";
+import { useEffect, useRef, type FormEvent, type MouseEvent, type RefObject } from "react";
+
+import { openBackLayer } from "@/lib/phone-back";
+import { imeComposing } from "@/lib/send-key";
 
 const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]';
 
@@ -27,7 +30,7 @@ export function useModalDialog(dialogRef: RefObject<HTMLElement | null>, onClose
     const focusable = () => Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE))
       .filter((element) => element.getAttribute("tabindex") !== "-1" && !element.closest("[hidden], [inert]"));
     const onKey = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) return;
+      if (event.defaultPrevented || imeComposing(event)) return;
       if (event.key === "Escape") {
         if (opensPopupNow(event.target) || insideNestedDialog(event.target, dialog)) return;
         event.preventDefault();
@@ -49,9 +52,26 @@ export function useModalDialog(dialogRef: RefObject<HTMLElement | null>, onClose
       }
     };
     dialog.addEventListener("keydown", onKey);
+    const leave = openBackLayer({ steps: 1, back: () => onCloseRef.current() });
     return () => {
+      leave();
       dialog.removeEventListener("keydown", onKey);
       previousFocus?.focus();
     };
   }, [dialogRef]);
+}
+
+/** For the scrim around a dialog with a Save or Create button: a press beside the dialog closes it until the person has
+ * written in a multi-line field. Escape and the dialog's own buttons always close it. */
+export function useScrimClose(onClose: () => void) {
+  const written = useRef(false);
+  return {
+    onInput: (event: FormEvent) => { if (event.target instanceof HTMLTextAreaElement) written.current = true; },
+    onMouseDown: (event: MouseEvent) => {
+      if (event.target !== event.currentTarget) return;
+      // The browser moves focus out of the dialog on a press, and Escape is heard only inside it.
+      if (written.current) event.preventDefault();
+      else onClose();
+    },
+  };
 }

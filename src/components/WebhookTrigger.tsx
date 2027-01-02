@@ -4,7 +4,7 @@ import { useRef, useState } from "react";
 import { Cloud, Laptop, Loader2, X } from "lucide-react";
 
 import { BotAvatar } from "@/components/Avatar";
-import { useModalDialog } from "@/hooks/use-modal-dialog";
+import { useModalDialog, useScrimClose } from "@/hooks/use-modal-dialog";
 import { cn } from "@/lib/cn";
 import { t } from "@/lib/i18n";
 import { boatCapableEngine } from "@/lib/remote-desktop";
@@ -21,7 +21,7 @@ export function suggestedName(prompt: string, bot?: Bot) {
 
 const FIELD = "w-full rounded-xl border border-hairline/60 bg-panel px-3.5 py-2.5 text-[13px] text-ink outline-none placeholder:text-ink-tertiary focus:border-accent/70";
 
-export function WebhookEditor({ webhook, bots, initialBotId, onClose, onCredential }: { webhook?: WebhookTrigger; bots: Bot[]; initialBotId?: string; onClose: () => void; onCredential: (credential: WebhookCredential, webhookId: string) => void }) {
+export function WebhookEditor({ webhook, bots, initialBotId, onClose, onCredential }: { webhook?: WebhookTrigger; bots: Bot[]; initialBotId?: string; onClose: () => void; onCredential: (credential: WebhookCredential, webhookId: string) => void | Promise<void> }) {
   const state = useStoreSelector((s) => ({ config: s.config, instances: s.instances }), sameFields);
   const dispatch = useStoreDispatch();
   const [botId, setBotId] = useState(webhook?.botId ?? (initialBotId && bots.some((bot) => bot.id === initialBotId) ? initialBotId : bots[0]?.id) ?? "");
@@ -34,6 +34,7 @@ export function WebhookEditor({ webhook, bots, initialBotId, onClose, onCredenti
   const [error, setError] = useState("");
   const dialogRef = useRef<HTMLDivElement>(null);
   useModalDialog(dialogRef, onClose);
+  const scrim = useScrimClose(onClose);
   const cloudReady = Boolean(state.config?.box.configured && boatCapableEngine(state.instances, bots.find((bot) => bot.id === botId)?.modelSelection.instanceId)?.snapshot.state === "available");
 
   const save = async () => {
@@ -49,8 +50,8 @@ export function WebhookEditor({ webhook, bots, initialBotId, onClose, onCredenti
     try {
       const response = await api(webhook ? `/api/webhooks/${webhook.id}` : "/api/webhooks", { method: webhook ? "PATCH" : "POST", body: JSON.stringify(input) });
       dispatch({ type: "webhookPatched", webhook: response.webhook });
+      if (response.credential) await Promise.resolve(onCredential(response.credential, response.webhook.id)).catch(() => undefined);
       onClose();
-      if (response.credential) onCredential(response.credential, response.webhook.id);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -59,7 +60,7 @@ export function WebhookEditor({ webhook, bots, initialBotId, onClose, onCredenti
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-5" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-5" {...scrim}>
       <div ref={dialogRef} role="dialog" aria-modal="true" aria-label={webhook ? t("automations.editor.app.editTitle") : t("automations.editor.app.title")} tabIndex={-1} className="flex max-h-[90vh] w-full max-w-[560px] flex-col overflow-hidden rounded-2xl border border-hairline/60 bg-panel shadow-2xl">
         <div className="flex items-start justify-between border-b border-hairline/40 px-5 py-4">
           <div>

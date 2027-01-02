@@ -20,13 +20,13 @@ export async function readFrames(body, onFrame, signal) {
   if (signal?.aborted) cancel();
   else signal?.addEventListener("abort", cancel, { once: true });
   const decoder = new TextDecoder();
-  let partial = "", data = [];
+  let partial = "", data = [], id;
   const dispatch = () => {
     if (!data.length) return;
     let frame = null;
     try { frame = JSON.parse(data.join("\n")); } catch {}
     data = [];
-    if (frame && typeof frame === "object") onFrame(frame);
+    if (frame && typeof frame === "object") onFrame(frame, id);
   };
   try {
     while (!signal?.aborted) {
@@ -38,6 +38,7 @@ export async function readFrames(body, onFrame, signal) {
         if (signal?.aborted) return;
         const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
         if (line === "") dispatch();
+        else if (line.startsWith("id:")) id = line.slice(line.startsWith("id: ") ? 4 : 3);
         else if (line.startsWith("data:")) data.push(line.slice(line.startsWith("data: ") ? 6 : 5));
       }
     }
@@ -102,13 +103,14 @@ async function refusal(response) {
   return new TalkServerError(body?.code === "moved" ? "moved" : "refused");
 }
 
-export function createTalkServer({ request, prefs, serverKey, starting = () => false }) {
+export function createTalkServer({ request, prefs, serverKey, checkDestination, submit, starting = () => false }) {
   let preparing = null;
   const down = () => new TalkServerError(starting() ? "starting" : "server-down");
 
   const quickAsksChat = async () => {
     const listing = await request("/api/bots?messages=0").catch(() => null);
     const bots = listing?.ok ? (await listing.json().catch(() => null))?.bots : null;
+    checkDestination?.();
     if (!Array.isArray(bots)) throw down();
     const bot = findMausBot(bots);
     if (!bot) throw new TalkServerError("no-mausbot");
@@ -120,6 +122,7 @@ export function createTalkServer({ request, prefs, serverKey, starting = () => f
     }).catch(() => { throw down(); });
     if (!made.ok) throw await refusal(made);
     const threadId = (await made.json().catch(() => null))?.task?.threadId;
+    checkDestination?.();
     if (typeof threadId !== "string") throw new TalkServerError("refused");
     const chat = { botId: bot.id, threadId };
     prefs.setQuickAsksChat(server, chat);
@@ -141,7 +144,10 @@ export function createTalkServer({ request, prefs, serverKey, starting = () => f
     if (signal.aborted) return aborted();
     signal.addEventListener("abort", aborted, { once: true });
 
-    const send = () => request(`/api/bots/${encodeURIComponent(chat.botId)}/messages`, {
+    const send = () => submit ? submit({ chat, text, sendId, signal: reading.signal }).then(
+      accepted => { if (!accepted) settle(resolve, "cancelled"); },
+      () => settle(reject, down()),
+    ) : request(`/api/bots/${encodeURIComponent(chat.botId)}/messages`, {
       method: "POST", headers: JSON_HEADERS, body: JSON.stringify({ text, threadId: chat.threadId, sendId }),
     }).then(
       async response => {

@@ -161,7 +161,7 @@ describe("RoutineRequestService", () => {
 
     it.each<Partial<RoutineInput>>([
       { enabled: false }, { botId: "bot-b" }, { target: "room-goal", groupId: "room-a" },
-      { runOn: "cloud" }, { continuity: true }, { sameConversation: false }, { timeoutMinutes: 10 }, { durationMinutes: 60 }, { overlap: "queue" },
+      { runOn: "cloud" }, { continuity: false }, { sameConversation: false }, { timeoutMinutes: 10 }, { durationMinutes: 60 }, { overlap: "queue" },
       { runOnStartup: true },
       { schedule: { type: "daily", time: "10:00", weekdays: [1, 3] } },
       { attachments: [{ id: "context", name: "Context", path: "/fixture/context.txt", kind: "file", size: 20 }] },
@@ -524,8 +524,9 @@ describe("RoutineRequestService", () => {
       operation: {
         routine: {
           ...(routine.sameConversation ? { sameConversation: routine.sameConversation } : {}),
+          ...(routine.continuity ? { continuity: routine.continuity } : {}),
           durationMinutes: routine.durationMinutes,
-          schedule: routine.schedule.type === "once"
+          schedule: routine.schedule.type === "event" ? { type: "event" } : routine.schedule.type === "once"
             ? { at: routine.schedule.at, type: "once" }
             : routine.schedule.type === "interval"
               ? {
@@ -1196,6 +1197,22 @@ describe("RoutineRequestService", () => {
       requestId: proposal.requestId,
       behavior: "allow",
     })).toMatchObject({ claimed: true, state: "invalid", status: 403 });
+  });
+
+  it("carries approved daily AI caps through create, update, unrelated edits and reset", async () => {
+    const { service, routines } = harness();
+    const apply = async (proposal: RoutineProposalInput) => {
+      const owner = { botId: "bot-a", threadId: "thread-a" };
+      const card = await service.propose({ ...owner, proposal });
+      expect(service.resolve({ ...owner, requestId: card.requestId, behavior: "allow" }).state).toBe("applied");
+      return routines.listRoutines()[0]!;
+    };
+    const created = await apply(createProposal({ maxAiRunsPerDay: 48 }));
+    expect(created.maxAiRunsPerDay).toBe(48);
+    const update = { action: "update" as const, routineId: created.id };
+    expect((await apply({ ...update, changes: { maxAiRunsPerDay: 100 } })).maxAiRunsPerDay).toBe(100);
+    expect((await apply({ ...update, changes: { name: "Edited" } })).maxAiRunsPerDay).toBe(100);
+    expect((await apply({ ...update, changes: { maxAiRunsPerDay: null } })).maxAiRunsPerDay).toBeUndefined();
   });
 
   it("applies update, pause, resume, run-now, and delete only to the owning bot", async () => {

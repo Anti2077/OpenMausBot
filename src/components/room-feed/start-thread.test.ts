@@ -12,13 +12,22 @@ describe("a line sent from the room feed", () => {
     const dispatch = vi.fn();
     const line = send();
     expect(await startFeedThread(line, dispatch, request as never)).toBe("new");
-    expect(request).toHaveBeenCalledWith("/api/groups/room/tasks", { method: "POST", body: JSON.stringify({ activate: false }) });
+    expect(request).toHaveBeenCalledWith("/api/groups/room/tasks", { method: "POST", body: JSON.stringify({ activate: false, sendId: line.sendId }) });
     expect(dispatch.mock.calls.map(([action]) => action)).toEqual([
       { type: "groupPatched", group: { id: "room", threadId: "current" } },
       { type: "openForkPanel", kind: "group", ownerId: "room", threadId: "new" },
       { ...line, threadId: "new" },
     ]);
     expect(dispatch.mock.calls.some(([action]) => action.type === "switchGroupTask" || action.type === "newGroupTask")).toBe(false);
+  });
+
+  it("stays in the feed when nobody but people will answer", async () => {
+    const dispatch = vi.fn();
+    const line = send();
+    expect(await startFeedThread(line, dispatch, (async () => ({ task: { threadId: "new" } })) as never, { quiet: true })).toBe("new");
+    expect(dispatch.mock.calls.map(([action]) => action)).toEqual([{ ...line, threadId: "new" }]);
+    await startFeedThread(send(), dispatch, (async () => { throw new Error("offline"); }) as never, { failed: "Your message wasn't sent." });
+    expect(dispatch).toHaveBeenLastCalledWith({ type: "error", message: "Your message wasn't sent." });
   });
 
   it("writes a retried send to the thread it already started", async () => {

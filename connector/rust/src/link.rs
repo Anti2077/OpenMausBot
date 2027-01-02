@@ -13,7 +13,7 @@ use url::Url;
 
 use crate::mux::{LinkMux, MAX_CHUNK, MuxConfig};
 use crate::outgoing::Outgoing;
-use crate::sites::{NetworkSite, format_network_site, parse_network_site};
+use crate::sites::{NetworkSite, format_network_site, parse_network_site, shown};
 
 pub const VERSION: &str = "1";
 pub const LINK_ASLEEP: u16 = 4001;
@@ -67,22 +67,42 @@ pub fn log_line(msg: &str) {
     println!("{secs}.{millis:03} {msg}");
 }
 
-/// Validates a Cloud base URL: `https://...`, or loopback `http://127.0.0.1|localhost|[::1][:port]`.
+/// "connected to <cloud> as \"<name>\"", with the Cloud-supplied name escaped as `shown` does (the Node connector's
+/// `shown(config.name)`), so a name can add no log line or terminal control.
+fn connected_line(config: &ConnectorConfig) -> String {
+    format!(
+        "connected to {} as \"{}\"",
+        config.cloud,
+        shown(&config.name)
+    )
+}
+
+/// "enrolled as \"<name>\"; saved <path>. Edit its \"allow\" list to narrow what this connector reaches."
+pub fn enrolled_line(name: &str, config_path: &std::path::Path) -> String {
+    format!(
+        "enrolled as \"{}\"; saved {}. Edit its \"allow\" list to narrow what this connector reaches.",
+        shown(name),
+        config_path.display()
+    )
+}
+
+/// Validates a Cloud base URL: `https://...`, or loopback `http://127.0.0.1|localhost|[::1][:port]`. Returns the
+/// origin, as the Node connector's `adminOrigin` does: credentials, a path, a query or a fragment never survive.
 pub fn validate_cloud_url(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim_end_matches('/');
-    let parsed = Url::parse(trimmed)
+    let parsed = Url::parse(raw.trim())
         .map_err(|_| "Give your Cloud's https address: --cloud https://…".to_owned())?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Give your Cloud's address without a user name or password.".to_owned());
+    }
     match parsed.scheme() {
-        "https" => Ok(trimmed.to_owned()),
+        "https" => Ok(parsed.origin().ascii_serialization()),
         "http" => {
             let is_loopback = matches!(
                 parsed.host_str(),
                 Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1")
             );
-            let clean_path = parsed.path() == "/" || parsed.path().is_empty();
-            if is_loopback && clean_path && parsed.query().is_none() && parsed.fragment().is_none()
-            {
-                Ok(trimmed.to_owned())
+            if is_loopback {
+                Ok(parsed.origin().ascii_serialization())
             } else {
                 Err("Give your Cloud's https address: --cloud https://…".to_owned())
             }
@@ -217,10 +237,7 @@ pub async fn run_once(config: &ConnectorConfig, allow_sites: Vec<NetworkSite>) -
         }
     };
 
-    log_line(&format!(
-        "connected to {} as \"{}\"",
-        config.cloud, config.name
-    ));
+    log_line(&connected_line(config));
 
     let (mut ws_write, mut ws_read) = ws_stream.split();
     let (ws_tx, mut ws_rx) = Outgoing::channel();
@@ -368,6 +385,14 @@ mod tests {
         );
         assert!(validate_cloud_url("http://evil.example.com").is_err());
         assert!(validate_cloud_url("ftp://acme.mausbot.cloud").is_err());
+        // Credentials in the address are refused, as the Node connector and the Admin refuse them.
+        assert!(validate_cloud_url("https://user:pass@acme.mausbot.cloud").is_err());
+        assert!(validate_cloud_url("http://user:pass@127.0.0.1:4100").is_err());
+        // A path, query or fragment is dropped: the origin is the Cloud, never a path under it.
+        assert_eq!(
+            validate_cloud_url("https://acme.mausbot.cloud/base?x=1#y"),
+            Ok("https://acme.mausbot.cloud".to_owned())
+        );
     }
 
     #[test]
@@ -379,6 +404,22 @@ mod tests {
         assert_eq!(
             ws_link_url("http://127.0.0.1:9000", "c-2"),
             Ok("ws://127.0.0.1:9000/api/network-connectors/c-2/link".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_connected_line_escapes_a_cloud_supplied_name() {
+        let config = ConnectorConfig {
+            cloud: "https://acme.mausbot.cloud".to_owned(),
+            id: "c-1".to_owned(),
+            secret: "s".to_owned(),
+            name: "evil\n2026 open snipeit.corp:443".to_owned(),
+            allow: vec![],
+        };
+        let line = connected_line(&config);
+        assert_eq!(
+            line,
+            "connected to https://acme.mausbot.cloud as \"evil\\u{a}2026 open snipeit.corp:443\""
         );
     }
 }

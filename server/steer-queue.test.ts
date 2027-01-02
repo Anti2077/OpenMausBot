@@ -7,13 +7,19 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
+import { deliverDirect } from "./direct-send.ts";
 import { chatFollowups, saveChatFollowup } from "./message-db.ts";
+import { ownersLine, ownWindowLine, ownWindowSendStarting } from "./own-window-sends.ts";
+import { modificationSource } from "./task-modification.ts";
 import { killCliTree } from "./procs.ts";
 import {
   cancelSteeredMessage,
+  reorderSteeredMessages,
   drainSteeredMessages,
   hasQueuedSteeredMessages,
   holdSteeredQueue,
+  STEER_HOLD_MS,
+  withQueueHeldBack,
   isSteeredMessageQueued,
   onSteeredQueueChange,
   queuedPointed,
@@ -56,6 +62,7 @@ function fakeStore(bots: BotRecord[]): SteerStore & { messages: Message[] } {
   let nextId = 0;
   return {
     messages,
+    messagesFor: () => messages,
     bot: (id) => bots.find((b) => b.id === id) ?? null,
     appendMessage: (threadId, message) => {
       const full: Message = { id: `m${(nextId += 1)}-${threadId}`, at: Date.now(), ...message };
@@ -72,6 +79,34 @@ function fakeStore(bots: BotRecord[]): SteerStore & { messages: Message[] } {
 }
 
 describe("steer-queue module", () => {
+  it.each([true, false])("does not combine an app and a 20-message Chief batch (app first: %s)", (appFirst) => {
+    const bot = fakeBot(`chief-${appFirst}`, `chief-queue-${appFirst}`, false);
+    const store = fakeStore([bot]), trigger = { kind: "user" as const }, run = vi.fn();
+    const app = () => queueSteeredMessage(bot.id, bot.threadId, "app message", { trigger, fromApp: { slug: "app" } as never });
+    if (appFirst) app();
+    for (let i = 1; i <= 21; i += 1) queueSteeredMessage(bot.id, bot.threadId, `plain ${i}`, { trigger });
+    if (!appFirst) app();
+    for (let i = 0; i < 3; i += 1) drainSteeredMessages(store, run, undefined, () => true);
+    const prompts = run.mock.calls.map(call => call[2]);
+    expect(prompts[appFirst ? 0 : 2]).toBe("app message");
+    expect(prompts[appFirst ? 2 : 1]).toBe("plain 21");
+    expect(prompts[appFirst ? 1 : 0]).toContain("Message 20 of 20:\n\nplain 20");
+  });
+
+  it("keeps tagged answers separate from discretionary mentions", () => {
+    const bot = fakeBot("mode-bot", "mode-thread", true);
+    const store = fakeStore([bot]);
+    queueSteeredMessage(bot.id, bot.threadId, "first", { tagAnswers: true, mentions: ["one"] });
+    queueSteeredMessage(bot.id, bot.threadId, "second", { mentions: ["two"] });
+    bot.busy = false;
+    const run = vi.fn();
+    drainSteeredMessages(store, run);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(hasQueuedSteeredMessages(bot.id, bot.threadId)).toBe(true);
+    drainSteeredMessages(store, run);
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
   it("keeps readable citation prompts byte-for-byte through queue, hold, and drain", () => {
     const bot = fakeBot("bot-citation-queue", "thread-citation-queue", true);
     const store = fakeStore([bot]);
@@ -85,6 +120,84 @@ describe("steer-queue module", () => {
     drainSteeredMessages(store, run);
     expect(run.mock.calls[0][2]).toBe(prompt);
     expect(store.messages[0].text).toBe(prompt);
+  });
+
+  it("keeps changes tied to separate requests ahead of ordinary work after restart", () => {
+    const bot = fakeBot("bot-restore-edits", "thread-restore-edits", false);
+    const store = fakeStore([bot]);
+    const run = vi.fn();
+    queueSteeredMessage(bot.id, bot.threadId, "independent work");
+    for (const id of ["a", "b"]) {
+      store.messages.push({ id, at: 1, role: "user", kind: "text", text: "request " + id });
+      queueSteeredMessage(bot.id, bot.threadId, "change " + id, { modification: true, originalRequestId: id });
+    }
+    restoreSteeredMessages();
+    for (let i = 0; i < 3; i++) drainSteeredMessages(store, run);
+    const prompts = run.mock.calls.map(call => call[2]);
+    expect(prompts).toHaveLength(3);
+    expect(prompts[0]).toContain("request a");
+    expect(prompts[0]).not.toContain("change b");
+    expect(prompts[1]).toContain("request b");
+    expect(prompts[2]).toBe("independent work");
+  });
+
+  it("keeps the same request through a second continuation and orders requeued changes by send time", () => {
+    const bot = fakeBot("bot-repeat", "thread-repeat", false);
+    const store = fakeStore([bot]);
+    const run = vi.fn();
+    store.messages.push({ id: "initial", at: 1, role: "user", kind: "text", text: "create a chart" });
+    const edit = modificationSource(store.messages);
+    queueSteeredMessage(bot.id, bot.threadId, "blue", { ...edit, queuedAt: 3 });
+    queueSteeredMessage(bot.id, bot.threadId, "red", { ...edit, first: true, queuedAt: 2 });
+    restoreSteeredMessages();
+    drainSteeredMessages(store, run);
+    expect(run.mock.calls[0][2]).toMatch(/1\. red[\s\S]*2\. blue/);
+    expect(run.mock.calls[0][6]).toMatchObject({ originalRequestId: "initial" });
+    const next = modificationSource(store.messages);
+    expect(next.originalRequestId).toBe("initial");
+    queueSteeredMessage(bot.id, bot.threadId, "add labels", next);
+    drainSteeredMessages(store, run);
+    expect(run.mock.calls[1][2]).toContain("create a chart");
+    expect(run.mock.calls[1][6]).toMatchObject({ originalRequestId: "initial" });
+  });
+
+  it("never forwards a person-only message as background for a change", () => {
+    const bot = fakeBot("bot-shared", "thread-shared", false);
+    const store = fakeStore([bot]);
+    const run = vi.fn();
+    store.messages.push({ id: "a", at: 1, role: "user", kind: "text", text: "draft a memo" });
+    store.messages.push({ id: "b", at: 2, role: "user", kind: "text", text: "people-only note", peopleOnly: true });
+    expect(modificationSource(store.messages).originalRequestId).toBe("a");
+    store.messages.push({ id: "c", at: 3, role: "user", kind: "text", text: "unrelated message" });
+    const edit = modificationSource(store.messages, { messageId: "a" });
+    expect(edit.originalRequestId).toBe("a");
+    queueSteeredMessage(bot.id, bot.threadId, "shorter", edit);
+    queueSteeredMessage(bot.id, bot.threadId, "older queued change", { modification: true, originalRequestId: "b" });
+    restoreSteeredMessages();
+    drainSteeredMessages(store, run);
+    drainSteeredMessages(store, run);
+    expect(run.mock.calls[0][2]).toContain("draft a memo");
+    expect(run.mock.calls[1][2]).toContain("older queued change");
+    for (const call of run.mock.calls) expect(call[2]).not.toMatch(/people-only note|unrelated message/);
+  });
+
+  it("continues a modification with the original request and the ordered changes", () => {
+    const bot = fakeBot("bot-modification-drain", "thread-modification-drain", false);
+    const store = fakeStore([bot]);
+    store.messages.push({ id: "orig", at: 1, role: "user", kind: "text", text: "draft the launch note" });
+    queueSteeredMessage(bot.id, bot.threadId, "use the staging URL", { modification: true, originalRequestId: "orig" });
+    queueSteeredMessage(bot.id, bot.threadId, "keep it under 80 words", { modification: true, originalRequestId: "orig" });
+    store.messages.push({ id: "other", at: 2, role: "user", kind: "text", text: "unrelated task" });
+    const run = vi.fn();
+    drainSteeredMessages(store, run);
+    expect(run.mock.calls[0][2]).not.toContain("unrelated task");
+    expect(run.mock.calls[0][3].steered).toBeUndefined();
+    expect(store.messages.slice(2).map((message) => message.text))
+      .toEqual(["use the staging URL", "keep it under 80 words"]);
+    expect(run.mock.calls[0][2]).toContain("draft the launch note");
+    expect(run.mock.calls[0][2]).toContain("1. use the staging URL");
+    expect(run.mock.calls[0][2]).toContain("2. keep it under 80 words");
+    expect(run.mock.calls[0][2]).toContain("later one wins");
   });
 
   // After a crash the first coordinator read opens the job runtime, whose restart changes drain the queue from inside it.
@@ -222,6 +335,19 @@ describe("steer-queue module", () => {
     expect(run.mock.calls[0][3].sender).toBeUndefined();
   });
 
+  it("keeps when a line was typed, also after a restart: it lands later, when more is in the chat", () => {
+    const bot = fakeBot("bot-typed-drain", "thread-typed-drain", true), store = fakeStore([bot]);
+    const { queuedAt } = queueSteeredMessage(bot.id, bot.threadId, "and send it");
+    void deliverDirect({ state: { atCapacity: true, threadBusy: false, groupTurn: false, parksBehindCoordination: false }, prompt: () => "and to Eve", why: () => undefined, start: vi.fn() }, { botId: bot.id, threadId: bot.threadId, text: "and to Eve", typedAt: 5 });
+    const rows = chatFollowups("bot").filter((each) => each.threadId === bot.threadId);
+    expect(rows.map((row) => queuedPointed(row.payload)), "when a restart cut its dispatch short").toEqual([{ typedAt: queuedAt }, { typedAt: 5 }]);
+    restoreSteeredMessages();
+    bot.busy = false;
+    drainSteeredMessages(store, vi.fn());
+    drainSteeredMessages(store, vi.fn());
+    expect(store.messages.map((message) => message.typedAt)).toEqual([queuedAt, 5]);
+  });
+
   it("keeps a call's via on the message it drains", () => {
     const bot = fakeBot("bot-via-drain", "thread-via-drain", true);
     const store = fakeStore([bot]);
@@ -241,6 +367,19 @@ describe("steer-queue module", () => {
     expect(run.mock.calls[1][3].via).toBe("call");
   });
 
+  it("keeps whose words a line sent again carries, after a restart and when a restart cut its dispatch short", () => {
+    const bot = fakeBot("bot-words-drain", "thread-words-drain", true);
+    const store = fakeStore([bot]);
+    const wordsFrom = { id: "p_guest", name: "Guest" };
+    void deliverDirect({ state: { atCapacity: true, threadBusy: false, groupTurn: false, parksBehindCoordination: false }, prompt: () => "call the baker", why: () => undefined, start: vi.fn() }, { botId: bot.id, threadId: bot.threadId, text: "call the baker", app: { wordsFrom } });
+    const [row] = chatFollowups("bot").filter((each) => each.threadId === bot.threadId);
+    expect(queuedPointed(row!.payload)).toMatchObject({ wordsFrom });
+    restoreSteeredMessages();
+    bot.busy = false;
+    drainSteeredMessages(store, vi.fn());
+    expect(store.messages.find((message) => message.text === "call the baker")).toMatchObject({ wordsFrom });
+  });
+
   it("keeps what the person pointed at on the line it drains, after a restart and when a restart cut its dispatch short", () => {
     const bot = fakeBot("bot-pointed-drain", "thread-pointed-drain", true);
     const store = fakeStore([bot]);
@@ -248,7 +387,7 @@ describe("steer-queue module", () => {
     const pointed = [{ appId: "", label: "an area on example.com", picture: "example.com-area-0a1b2c3d.png" }];
     queueSteeredMessage(bot.id, bot.threadId, "make this green", { pointedRefs: pointed });
     const [row] = chatFollowups("bot").filter((each) => each.threadId === bot.threadId);
-    expect(queuedPointed(row!.payload)).toEqual({ pointed });
+    expect(queuedPointed(row!.payload)).toMatchObject({ pointed });
     restoreSteeredMessages();
     bot.busy = false;
     drainSteeredMessages(store, run);
@@ -379,6 +518,29 @@ describe("steer-queue module", () => {
     expect(run.mock.calls.map((call) => call[2])).toEqual(["older person line", "my own request"]);
   });
 
+  it.each(["app", "owner"] as const)("keeps mini-app and companion turns separate, %s first", (first) => {
+    const bot = fakeBot("bot-" + first, "mixed-" + first, false);
+    const store = fakeStore([bot]);
+    const run = vi.fn();
+    const sources = first === "app" ? ["app", "owner"] : ["owner", "app"];
+    for (const source of sources) {
+      for (const word of ["one", "two"]) {
+        const text = source + " " + word;
+        const sendId = source + "-" + word;
+        if (source === "owner") ownWindowSendStarting(bot.threadId, sendId, text, "companion")(true);
+        queueSteeredMessage(bot.id, bot.threadId, text, {
+          sendId,
+          ...(source === "app" ? { fromApp: { messageId: "card", title: "Test" } } : {}),
+        });
+      }
+    }
+    drainSteeredMessages(store, run);
+    drainSteeredMessages(store, run);
+    expect(run.mock.calls.map(([, , prompt, line]) => [
+      prompt, ownersLine(bot.threadId, line), ownWindowLine(bot.threadId, line),
+    ])).toEqual(sources.map((source) => [source + " one\n\n" + source + " two", source === "owner", false]));
+  });
+
   it("drains one call's spoken lines as one turn, and the next call's as its own", () => {
     const bot = fakeBot("bot-call-groups", "thread-call-groups", true);
     const store = fakeStore([bot]);
@@ -486,11 +648,15 @@ describe("steer-queue module", () => {
 
       const held = holdSteeredQueue(bot.id, bot.threadId, queued.id);
       expect(held?.items.map((item) => item.text)).toEqual(["steer me", "second"]);
+      const statuses = () => chatFollowups("bot").filter((row) => row.threadId === bot.threadId).map((row) => row.status);
+      expect(statuses()).toEqual(["dispatching", "dispatching"]);
       expect(_queuedCount(bot.threadId)).toBe(0);
       drainSteeredMessages(store, run);
       expect(run).not.toHaveBeenCalled();
 
       restoreHeldSteeredQueue(held!);
+      expect(statuses()).toEqual(["pending", "pending"]);
+      restoreSteeredMessages();
       expect(_queuedCount(bot.threadId)).toBe(2);
       drainSteeredMessages(store, run);
       expect(run).toHaveBeenCalledTimes(1);
@@ -516,11 +682,68 @@ describe("steer-queue module", () => {
     }
   });
 
-  it("settling a held queue marks its durable rows delivered: a restart does not replay them", () => {
+  it("leaves the lines that stay in the queue, and puts refused ones back in their places", () => {
+    const botId = "bot-hold-some", threadId = "thread-hold-some";
+    const ids = ["one", "/swarm two", "three"].map((text) => queueSteeredMessage(botId, threadId, text).id);
+    const texts = () => (queuedSteerSnapshot(() => true)[threadId] ?? []).map((item) => item.text);
+    const command = (item: { text: string }) => item.text.startsWith("/swarm");
+    try {
+      const held = holdSteeredQueue(botId, threadId, ids[1]!, command)!;
+      expect(held.items.map((item) => item.text)).toEqual(["one", "three"]);
+      expect(texts()).toEqual(["/swarm two"]);
+      ids.push(queueSteeredMessage(botId, threadId, "four").id);
+      restoreHeldSteeredQueue(held);
+      expect(texts()).toEqual(["one", "/swarm two", "three", "four"]);
+
+      const none = holdSteeredQueue(botId, threadId, ids[0]!, () => true)!;
+      expect(none.items).toEqual([]);
+      restoreHeldSteeredQueue(none);
+      expect(texts()).toEqual(["one", "/swarm two", "three", "four"]);
+    } finally {
+      for (const id of ids) cancelSteeredMessage(botId, id);
+    }
+  });
+
+  it("lets the queue go on when an engine never answers a steer", async () => {
+    vi.useFakeTimers();
+    const bot = fakeBot("bot-hold-late", "thread-hold-late", false);
+    const store = fakeStore([bot]);
+    const run = vi.fn(), drain = vi.fn(() => drainSteeredMessages(store, run));
+    const waiting = queueSteeredMessage(bot.id, bot.threadId, "still waiting");
+    try {
+      let answer!: () => void;
+      const steer = withQueueHeldBack(bot.threadId, drain, () => new Promise<void>((resolve) => { answer = resolve; }));
+      drainSteeredMessages(store, run);
+      vi.advanceTimersByTime(STEER_HOLD_MS - 1);
+      expect(run).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(drain).toHaveBeenCalledOnce();
+      expect(run).toHaveBeenCalledOnce();
+      // A later steer holds the queue for itself: the late answer to the first does not let it go.
+      const next = withQueueHeldBack(bot.threadId, drain, () => new Promise<void>(() => {}));
+      answer();
+      await steer;
+      const later = queueSteeredMessage(bot.id, bot.threadId, "sent later");
+      bot.busy = false;
+      drainSteeredMessages(store, run);
+      expect(run).toHaveBeenCalledOnce();
+      vi.advanceTimersByTime(STEER_HOLD_MS);
+      expect(run).toHaveBeenCalledTimes(2);
+      cancelSteeredMessage(bot.id, later.id);
+      void next;
+    } finally {
+      vi.useRealTimers();
+      cancelSteeredMessage(bot.id, waiting.id);
+    }
+  });
+
+  it("a restart cannot replay held words while awaiting a steer reply or after settlement", () => {
     const bot = fakeBot("bot-hold-settle", "thread-hold-settle", true);
     const first = queueSteeredMessage(bot.id, bot.threadId, "folded into the running turn");
     const second = queueSteeredMessage(bot.id, bot.threadId, "also folded");
     const held = holdSteeredQueue(bot.id, bot.threadId, first.id)!;
+    restoreSteeredMessages();
+    expect(_queuedCount(bot.threadId)).toBe(0);
     settleHeldSteeredQueue(held);
     restoreSteeredMessages();
     expect(_queuedCount(bot.threadId)).toBe(0);
@@ -733,6 +956,108 @@ describe("steer-queue module", () => {
     expect(_queuedCount("thread-original-cancel")).toBe(1);
     expect(cancelSteeredMessage(bot.id, queued.id, "thread-original-cancel")).toBe(true);
     expect(_queuedCount("thread-original-cancel")).toBe(0);
+  });
+
+  it("restores priority for edits saved without placement until the person reorders them", () => {
+    const bot = fakeBot("bot-old-edit", "thread-old-edit", false);
+    fakeStore([bot]);
+    const ordinary = queueSteeredMessage(bot.id, bot.threadId, "next task");
+    saveChatFollowup({ id: "legacy-edit", kind: "bot", ownerId: bot.id, threadId: bot.threadId,
+      payload: { text: "keep it short", prompt: "keep it short", modification: true, originalRequestId: "request" } });
+    const order = () => queuedSteerSnapshot(() => true)[bot.threadId]?.map(row => row.text);
+    restoreSteeredMessages();
+    expect(order()).toEqual(["keep it short", "next task"]);
+    expect(reorderSteeredMessages(bot.id, bot.threadId, [ordinary.id, "legacy-edit"])).toBe(true);
+    restoreSteeredMessages();
+    restoreSteeredMessages();
+    expect(order()).toEqual(["next task", "keep it short"]);
+  });
+
+  it("preserves a person's chosen modification order across repeated restarts", () => {
+    const bot = fakeBot("bot-modification-order", "thread-modification-order", false);
+    const store = fakeStore([bot]);
+    const run = vi.fn();
+    const change = { modification: true as const, originalRequestId: "request" };
+    store.messages.push({ id: "request", at: 1, role: "user", kind: "text", text: "draw a chart" });
+    const red = queueSteeredMessage(bot.id, bot.threadId, "red", { ...change, queuedAt: 10 });
+    const blue = queueSteeredMessage(bot.id, bot.threadId, "blue", { ...change, queuedAt: 20 });
+    expect(reorderSteeredMessages(bot.id, bot.threadId, [blue.id, red.id])).toBe(true);
+    restoreSteeredMessages();
+    queueSteeredMessage(bot.id, bot.threadId, "large", { ...change, queuedAt: 30 });
+    restoreSteeredMessages();
+    expect(queuedSteerSnapshot(() => true)[bot.threadId]?.map(row => row.text)).toEqual(["blue", "red", "large"]);
+    for (let i = 0; i < 3; i++) drainSteeredMessages(store, run);
+    expect(store.messages.slice(1).map(message => message.text)).toEqual(["blue", "red", "large"]);
+    expect(run.mock.calls.map(call => call[2]).join(" ")).toMatch(/blue[\s\S]*red[\s\S]*large/);
+  });
+
+  it("reorders queued messages, notifies listeners, and drains in the new order", () => {
+    const bot = fakeBot("bot-reorder", "thread-reorder", true);
+    const store = fakeStore([bot]);
+    const first = queueSteeredMessage(bot.id, bot.threadId, "first");
+    const second = queueSteeredMessage(bot.id, bot.threadId, "second");
+    const third = queueSteeredMessage(bot.id, bot.threadId, "third");
+
+    const changes = vi.fn();
+    const stop = onSteeredQueueChange(changes);
+    try {
+      expect(reorderSteeredMessages(bot.id, bot.threadId, [third.id, first.id])).toBe(true);
+      expect(changes).toHaveBeenCalledTimes(1);
+      expect(queuedSteerSnapshot(() => true)[bot.threadId]?.map((item) => item.text)).toEqual(["third", "first", "second"]);
+
+      expect(reorderSteeredMessages(bot.id, bot.threadId, [second.id, third.id, first.id])).toBe(true);
+      expect(changes).toHaveBeenCalledTimes(2);
+      expect(queuedSteerSnapshot(() => true)[bot.threadId]?.map((item) => item.text)).toEqual(["second", "third", "first"]);
+
+      bot.busy = false;
+      const run = vi.fn();
+      drainSteeredMessages(store, run);
+      drainSteeredMessages(store, run);
+      expect(run.mock.calls.map((call) => call[2]).join("\n\n")).toBe("second\n\nthird\n\nfirst");
+    } finally {
+      stop();
+    }
+  });
+
+  it("rejects invalid reorder requests without mutating the queue", () => {
+    const bot = fakeBot("bot-reorder-bad", "thread-reorder-bad", true);
+    const first = queueSteeredMessage(bot.id, bot.threadId, "first");
+    const second = queueSteeredMessage(bot.id, bot.threadId, "second");
+
+    const changes = vi.fn();
+    const stop = onSteeredQueueChange(changes);
+    try {
+      expect(reorderSteeredMessages(bot.id, bot.threadId, [])).toBe(false);
+      expect(reorderSteeredMessages(bot.id, bot.threadId, [first.id, first.id])).toBe(false);
+      expect(reorderSteeredMessages(bot.id, bot.threadId, ["missing"])).toBe(false);
+      expect(reorderSteeredMessages("other-bot", bot.threadId, [second.id, first.id])).toBe(false);
+      expect(reorderSteeredMessages(bot.id, "other-thread", [second.id, first.id])).toBe(false);
+      expect(changes).not.toHaveBeenCalled();
+      expect(queuedSteerSnapshot(() => true)[bot.threadId]?.map((item) => item.text)).toEqual(["first", "second"]);
+    } finally {
+      stop();
+      cancelSteeredMessage(bot.id, first.id, bot.threadId);
+      cancelSteeredMessage(bot.id, second.id, bot.threadId);
+    }
+  });
+
+  it("keeps hidden rowId items pinned ahead of reordered visible items and rejects them in orderedIds", () => {
+    const bot = fakeBot("bot-reorder-hidden", "thread-reorder-hidden", true);
+    const store = fakeStore([bot]);
+    const hidden = queueSteeredMessage(bot.id, bot.threadId, "already in transcript", { rowId: "msg-1" });
+    const first = queueSteeredMessage(bot.id, bot.threadId, "first visible");
+    const second = queueSteeredMessage(bot.id, bot.threadId, "second visible");
+
+    expect(reorderSteeredMessages(bot.id, bot.threadId, [hidden.id, second.id])).toBe(false);
+    expect(reorderSteeredMessages(bot.id, bot.threadId, [second.id, first.id])).toBe(true);
+    expect(queuedSteerSnapshot(() => true)[bot.threadId]?.map((item) => item.text)).toEqual(["second visible", "first visible"]);
+
+    bot.busy = false;
+    const run = vi.fn();
+    drainSteeredMessages(store, run);
+    drainSteeredMessages(store, run);
+    expect(run.mock.calls[0][2]).toContain("already in transcript");
+    expect(run.mock.calls.map((call) => call[2]).join("\n\n")).toBe("already in transcript\n\nsecond visible\n\nfirst visible");
   });
 
   it("fires nothing when nothing is queued", () => {
@@ -953,10 +1278,11 @@ describe("steer-queue e2e (fake ACP fleet)", () => {
     if (process.env.PATH) env.PATH = process.env.PATH;
     // Without SystemRoot, winsock fails to initialize in the child.
     if (process.env.SystemRoot) env.SystemRoot = process.env.SystemRoot;
-    child = spawn(process.execPath, ["--import", pathToFileURL(prelude).href, join(SERVER_DIR, "index.ts")], {
+    const clock = pathToFileURL(join(SERVER_DIR, "testing", "movable-clock.mjs")).href;
+    child = spawn(process.execPath, ["--import", clock, "--import", pathToFileURL(prelude).href, join(SERVER_DIR, "index.ts")], {
       cwd: join(SERVER_DIR, ".."),
       env,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["ignore", "pipe", "pipe", "ipc"],
     });
     child.stderr!.on("data", (c) => (stderr += c));
 
@@ -1114,6 +1440,8 @@ describe("steer-queue e2e (fake ACP fleet)", () => {
         }
       }, "the hung prompt");
       expect((await api("POST", `/api/bots/${bot.id}/interrupt`)).status).toBe(200);
+      // This engine ignores the stop, so its process is ended five seconds later. They pass at once on the server's clock.
+      child.send(5_000);
 
       await until(async () => {
         const snapshot = await botById(bot.id);

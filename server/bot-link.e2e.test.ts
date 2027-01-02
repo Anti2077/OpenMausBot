@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { expect, it } from "vitest";
 import { launchVerificationServer, runControlOmb } from "../scripts/control-omb.ts";
 import { linkedAddress } from "../electron/bot-link-address.mjs";
+import { JUST_DO_IT_PROMPT } from "./system-prompt.ts";
 
 type Fixture = Awaited<ReturnType<typeof launchVerificationServer>>;
 
@@ -184,6 +185,7 @@ it("a bot on the computer and a bot on the person's own server hand each other w
     const drafted = computer.providerTurns().filter((turn) => turn.botId === writer.id).at(-1);
     expect(drafted).toMatchObject({ permissionMode: "acceptEdits", restricted: true });
     expect(JSON.stringify(drafted.prompt)).toContain("Running commands on this server is off for work from My server");
+    expect(drafted.system, "a limited turn is not told Full access is on").not.toContain(JUST_DO_IT_PROMPT.trim());
     expect(JSON.stringify(drafted.evidence)).toContain("it may not change settings, add tools, or start or schedule work outside this conversation");
     expect(drafted.approval).toMatchObject({ behavior: "deny" });
     const workHere = (await computer.api("GET", "/api/bots")).bots.find((bot: any) => bot.id === writer.id).tasks.find((task: any) => /Atlas/.test(task.title ?? ""));
@@ -224,6 +226,7 @@ it("a bot on the computer and a bot on the person's own server hand each other w
     // does, though the person's own line started the round.
     const confirmed = computer.providerTurns().filter((turn) => turn.botId === writer.id).at(-1);
     expect(confirmed).toMatchObject({ permissionMode: "acceptEdits", restricted: true });
+    expect(confirmed.system, "nor is a limited room turn").not.toContain(JUST_DO_IT_PROMPT.trim());
     expect(JSON.stringify(confirmed.prompt)).toContain("Running commands on this server is off for work from My server");
     const roomWork = (await home.api("GET", "/api/bots")).bots.find((bot: any) => bot.id === atlas.id).tasks.find((task: any) => task.title === "@Launch · work");
     expect(roomWork, "the room's turns run in one thread of their own on the server").toBeTruthy();
@@ -366,6 +369,61 @@ it("with the link on, an ordinary bot's roster has the other place's bots and a 
     expect(said).toHaveLength(1);
     expect(said[0]).toContain(`Ziggy here (id ${ziggyHere.id})`);
     expect(said[0]).toContain(`Ziggy on My server (id ${linkedAddress(paired.place.id, ziggyThere.id)})`);
+  } finally {
+    await Promise.all(fixtures.map((fixture) => fixture.close()));
+  }
+}, 180_000);
+
+it("refuses a picked model on a call with a local and a linked teammate, and sends the same call without one", async () => {
+  const fixtures = [await launchVerificationServer({}, undefined, undefined, undefined, undefined, { scripted: true }),
+    await launchVerificationServer({}, undefined, undefined, undefined, undefined, { scripted: true })];
+  const computer = place(fixtures[0]!), home = place(fixtures[1]!);
+  try {
+    const writer = (await computer.cli("new-bot", "--name", "Writer")).bot;
+    const local = (await computer.cli("new-bot", "--name", "Local")).bot;
+    const atlas = (await home.cli("new-bot", "--name", "Atlas")).bot;
+    const pairing = await home.api("POST", "/api/auth/pairing", { label: "The person's app", scopes: ["admin", "client"] });
+    const owner = (await home.api("POST", "/api/auth/pair", { code: pairing.code })).token as string;
+    const thisComputer = { id: (await computer.api("GET", "/.well-known/openmausbot/environment")).environmentId as string, name: "Sam's Mac" };
+    const paired = await home.api("POST", "/api/bot-link/pair", { computer: thisComputer, name: "My server", kind: "computer" }, { token: owner });
+    await computer.api("PUT", "/api/bot-link", { on: true, origin: home.url, token: paired.token, name: "Sam's Mac", cloud: paired.place });
+    await expect.poll(async () => (await computer.api("GET", "/api/bot-link")).online, { timeout: 15_000 }).toBe(true);
+    await expect.poll(async () => ((await computer.api("GET", "/api/bot-link/bots")).bots as any[]).map((row) => row.name), { timeout: 15_000 }).toContain("Atlas");
+
+    const taskCount = async (side: typeof computer, botId: string) =>
+      (((await side.api("GET", "/api/bots")).bots as any[]).find((bot) => bot.id === botId)?.tasks ?? []).length;
+    const evidence = () => ((computer.providerTurns().filter((turn) => turn.botId === writer.id).at(-1)?.evidence ?? []) as any[])
+      .filter((entry) => entry?.step).map((entry) => JSON.stringify(entry.response));
+    const localBefore = await taskCount(computer, local.id), atlasBefore = await taskCount(home, atlas.id), writerBefore = await taskCount(computer, writer.id);
+
+    computer.plan(writer.id, {
+      steps: [{ tool: "coordinate_bots", arguments: { bot_ids: [local.id, "Atlas"], request_key: "picked-mixed", thread: "new", reply: "none", model_selection: { instanceId: "claude", model: "claude-opus-5" }, message: "Check this on the picked model." }, expectError: true }],
+      reply: "Refused the picked call.",
+    });
+    await computer.cli("send", "--bot", writer.id, "--task", writer.activeTaskId, "--text", "Ask Local and Atlas with a picked model.");
+    expect((await computer.cli("wait", "--bot", writer.id, "--task", writer.activeTaskId, "--timeout", "30")).status).toBe("settled");
+    const refused = evidence();
+    expect(refused).toHaveLength(1);
+    expect(refused[0]).toContain("model_selection works only on teammates on this server");
+    expect(await taskCount(computer, local.id)).toBe(localBefore);
+    expect(await taskCount(home, atlas.id)).toBe(atlasBefore);
+    expect(await taskCount(computer, writer.id)).toBe(writerBefore);
+
+    computer.plan(writer.id, {
+      steps: [{ tool: "coordinate_bots", arguments: { bot_ids: [local.id, "Atlas"], request_key: "plain-mixed", thread: "new", reply: "none", message: "Check this without a picked model." } }],
+      reply: "Sent both.",
+    });
+    computer.plan(local.id, { reply: "Local checked it." });
+    home.plan(atlas.id, { reply: "Atlas checked it." });
+    await computer.cli("send", "--bot", writer.id, "--task", writer.activeTaskId, "--text", "Ask Local and Atlas without a picked model.");
+    expect((await computer.cli("wait", "--bot", writer.id, "--task", writer.activeTaskId, "--timeout", "30")).status).toBe("settled");
+    const delivered = evidence();
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]).not.toContain("model_selection works only");
+    await expect.poll(async () => await taskCount(computer, local.id), { timeout: 20_000 }).toBe(localBefore + 1);
+    await expect.poll(async () => await taskCount(home, atlas.id), { timeout: 20_000 }).toBe(atlasBefore + 1);
+    await expect.poll(() => computer.providerTurns().some((turn) => turn.botId === local.id && JSON.stringify(turn.prompt).includes("Check this without a picked model.")), { timeout: 20_000 }).toBe(true);
+    await expect.poll(() => home.providerTurns().some((turn) => turn.botId === atlas.id && JSON.stringify(turn.prompt).includes("Check this without a picked model.")), { timeout: 20_000 }).toBe(true);
   } finally {
     await Promise.all(fixtures.map((fixture) => fixture.close()));
   }

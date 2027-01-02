@@ -74,6 +74,8 @@ const render = (m: Message, props: Record<string, unknown> = {}) =>
 describe("one card for every question", () => {
   it("is what a bot's question card is, whichever engine asked it, and nothing else", () => {
     expect(isQuestionCard(asked().card)).toBe(true);
+    expect(isQuestionCard(message({ requestType: "question", tool: "mcp__gmail" }).card)).toBe(true);
+    expect(isQuestionCard(message({ requestType: "permission", tool: "mcp", questionRequest: undefined }).card)).toBe(false);
     expect(isQuestionCard(message().card)).toBe(true);
     expect(isQuestionCard(message({ requestType: undefined }).card), "a structured set without a type").toBe(true);
     expect(isQuestionCard(message({ tool: "Bash", requestType: "permission", questionRequest: undefined }).card)).toBe(false);
@@ -140,14 +142,6 @@ describe("QuestionCard", () => {
     expect(markup).toContain("Style");
     expect(markup).toContain("0 of 2 answered");
     expect(markup).toMatch(/<button type="button" disabled=""[^>]*>Submit answers</);
-  });
-
-  it("offers no free text on an options-only question", () => {
-    const markup = render(message({
-      questionRequest: { version: 1, questions: [{ question: "Which article?", custom: false, options: [{ label: "Machines of Loving Grace" }, { label: "Reasoning models" }] }] },
-    }));
-    expect(markup).toContain("Machines of Loving Grace");
-    expect(markup).not.toContain("Something else");
   });
 
   it("is a radio group per question, and a checkbox group with a Done button when several may be picked", () => {

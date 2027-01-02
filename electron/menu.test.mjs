@@ -7,7 +7,9 @@ vi.mock("electron", () => ({
 
 import { readFileSync } from "node:fs";
 import nativeText from "./native-text.cjs";
+import { createChatBubble } from "./chat-bubble.mjs";
 import { buildApplicationMenu } from "./menu.mjs";
+import { installPlacePage } from "./place-page.mjs";
 import { placeRowsKey } from "./server-menu-places.mjs";
 
 describe("buildApplicationMenu", () => {
@@ -34,6 +36,15 @@ describe("buildApplicationMenu", () => {
         ...overrides,
       }),
     );
+
+  it("only offers media copies on the Mac and sends an explicit preference", () => {
+    const openMedia = { checked: false, onToggle: vi.fn() };
+    const item = platform => build(platform, { openMedia })[0].submenu.find(entry => entry.id === "open-media");
+    expect(item("linux")).toBeUndefined();
+    expect(item("darwin")).toMatchObject({ type: "checkbox", checked: false });
+    item("darwin").click();
+    expect(openMedia.onToggle).toHaveBeenCalledWith(true);
+  });
 
   it.each(["darwin", "linux", "win32"])("lists a saved local environment by its folder, so switching servers never fails on %s", platform => {
     const onSwitch = vi.fn();
@@ -125,6 +136,17 @@ describe("buildApplicationMenu", () => {
     expect(build(platform).flatMap((menu) => menu.submenu ?? []).some((entry) => entry.id === "open-at-login")).toBe(false);
   });
 
+  it.each(["darwin", "linux", "win32"])("offers Chat Bubble at the end of the Window menu on %s, only when main offers it", (platform) => {
+    const onToggle = vi.fn();
+    const windowMenu = (template) => template.find((menu) => menu.label === "Window").submenu;
+    const items = windowMenu(build(platform, { chatBubble: { checked: true, onToggle } }));
+    expect(items.at(-2)).toEqual({ type: "separator" });
+    expect(items.at(-1)).toMatchObject({ id: "chat-bubble", label: "Chat Bubble", type: "checkbox", checked: true });
+    items.at(-1).click();
+    expect(onToggle).toHaveBeenCalledWith(false);
+    expect(windowMenu(build(platform)).some((entry) => entry.id === "chat-bubble")).toBe(false);
+  });
+
   it("macOS app menu wires an explicit Settings item to the settings callback", () => {
     const onOpenSettings = vi.fn();
     const template = build("darwin", { onOpenSettings });
@@ -134,6 +156,17 @@ describe("buildApplicationMenu", () => {
     expect(item.click).toBeTypeOf("function");
     item.click();
     expect(onOpenSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers Point at something under Settings only while Show and tell runs, and choosing it shows the crosshair", () => {
+    const pointAt = vi.fn();
+    const items = build("darwin", { pointAt })[0].submenu;
+    const item = items.find((entry) => entry.id === "point-at-something");
+    expect(item.label).toBe("Point at something");
+    expect(items.indexOf(item)).toBe(items.findIndex((entry) => entry.label === "Settings…") + 1);
+    item.click();
+    expect(pointAt).toHaveBeenCalledTimes(1);
+    expect(build("darwin")[0].submenu.some((entry) => entry.id === "point-at-something")).toBe(false);
   });
 
   it.each([["linux", false], ["linux", true], ["win32", false], ["win32", true]])(
@@ -262,7 +295,8 @@ describe("buildApplicationMenu", () => {
     },
   };
   ELECTRON_DEFAULTS.linux = ELECTRON_DEFAULTS.win32;
-  const roles = (items) => items.filter((item) => item.visible !== false).map((item) => (item.type === "separator" ? "-" : item.submenu ? roles(item.submenu) : item.role));
+  // Reload, Developer Tools and zoom are the place page's own items (id: the role they stand in for), not roles.
+  const roles = (items) => items.filter((item) => item.visible !== false).map((item) => (item.type === "separator" ? "-" : item.submenu ? roles(item.submenu) : item.role ?? item.id));
   const labelled = (items) => items.flatMap((item) => (item.type === "separator" ? [] : [item, ...(item.submenu ? labelled(item.submenu) : [])]));
 
   it.each(["darwin", "win32", "linux"])("writes out Electron's own role menus on %s, each item with a label", (platform) => {
@@ -278,9 +312,77 @@ describe("buildApplicationMenu", () => {
 
   it.each([["win32", true], ["linux", true], ["darwin", false]])("zooms in with Ctrl+= too on %s, without a second visible Zoom In", (platform, extra) => {
     const view = build(platform).find((entry) => entry.role === "viewMenu").submenu;
-    const zoomIn = view.filter((entry) => entry.role === "zoomIn");
-    expect(zoomIn.filter((entry) => entry.visible !== false)).toEqual([{ role: "zoomIn", label: "Zoom In" }]);
-    expect(zoomIn.filter((entry) => entry.accelerator === "CommandOrControl+=")).toEqual(extra ? [{ role: "zoomIn", label: "Zoom In", accelerator: "CommandOrControl+=", visible: false }] : []);
+    const zoomIn = view.filter((entry) => entry.label === "Zoom In").map(({ click, ...entry }) => ({ ...entry, click: typeof click }));
+    expect(zoomIn.filter((entry) => entry.visible !== false)).toEqual([{ id: "zoomIn", label: "Zoom In", accelerator: "CommandOrControl+Plus", click: "function" }]);
+    expect(zoomIn.filter((entry) => entry.accelerator === "CommandOrControl+=")).toEqual(extra ? [{ id: "zoomInEquals", label: "Zoom In", accelerator: "CommandOrControl+=", click: "function", visible: false }] : []);
+  });
+
+  // Electron 43's role accelerators (menu-item-roles.ts), kept on the items that replaced the roles.
+  it.each([["darwin", "Alt+Command+I"], ["win32", "Ctrl+Shift+I"], ["linux", "Ctrl+Shift+I"]])("keeps each page command's role key on %s", (platform, devTools) => {
+    const view = build(platform).find((entry) => entry.role === "viewMenu").submenu.filter((entry) => entry.visible !== false && entry.id);
+    expect(Object.fromEntries(view.map((entry) => [entry.id, entry.accelerator]))).toEqual({ reload: "CmdOrCtrl+R", forceReload: "Shift+CmdOrCtrl+R",
+      toggleDevTools: devTools, resetZoom: "CommandOrControl+0", zoomIn: "CommandOrControl+Plus", zoomOut: "CommandOrControl+-" });
+    expect(view.filter((entry) => entry.role)).toEqual([]);
+  });
+
+  it("acts on the page place-page.mjs names: the focused page, or for reload and DevTools the page a focused DevTools inspects", () => {
+    const page = { zoomLevel: 1, reload: vi.fn(), reloadIgnoringCache: vi.fn(), toggleDevTools: vi.fn() };
+    const devTools = { zoomLevel: 2 };
+    page.devToolsWebContents = devTools;
+    let focused = page;
+    installPlacePage({ window: () => null, webContents: { getFocusedWebContents: () => focused, getAllWebContents: () => [page, devTools] } });
+    const view = Object.fromEntries(build("darwin").find((entry) => entry.role === "viewMenu").submenu.filter((entry) => entry.id).map((entry) => [entry.id, entry]));
+    view.zoomIn.click(); view.zoomIn.click(); view.zoomOut.click();
+    expect(page.zoomLevel).toBe(1.5);
+    view.resetZoom.click();
+    expect(page.zoomLevel).toBe(0);
+    focused = devTools;
+    view.reload.click(); view.forceReload.click(); view.toggleDevTools.click(); view.zoomIn.click();
+    expect([page.reload, page.reloadIgnoringCache, page.toggleDevTools].map((fn) => fn.mock.calls.length)).toEqual([1, 1, 1]);
+    expect([page.zoomLevel, devTools.zoomLevel]).toEqual([0, 2.5]);
+    focused = null;
+    view.reload.click(); view.zoomIn.click();
+    expect(page.reload).toHaveBeenCalledOnce();
+    installPlacePage({ window: () => null });
+  });
+
+  it.each([["the focused page's zoom", false], ["the app's own zoom", true]])("leaves the chat bubble's fixed-size page out of Zoom In and Zoom Out with %s", (_name, own) => {
+    const made = [];
+    class FakeBrowserWindow {
+      constructor() { this.webContents = { on: () => {}, setWindowOpenHandler: () => {}, zoomLevel: 0 }; made.push(this); }
+      on() {} setAlwaysOnTop() {} setVisibleOnAllWorkspaces() {} getBounds() { return { x: 0, y: 0, width: 120, height: 48 }; } loadURL() { return Promise.resolve(); } isDestroyed() { return false; }
+    }
+    const area = { x: 0, y: 0, width: 800, height: 600 };
+    createChatBubble({ BrowserWindow: FakeBrowserWindow, screen: { getPrimaryDisplay: () => ({ id: 1, workArea: area }), getAllDisplays: () => [] },
+      nativeImage: { createFromPath: () => ({ isEmpty: () => false, resize: () => ({ toPNG: () => Buffer.from("png") }) }) }, iconPath: "icon.png",
+      store: { read: () => ({}), write: () => {} }, platform: "linux" }).set(true);
+    const page = made[0].webContents;
+    page.zoomLevel = 0.5;
+    installPlacePage({ window: () => null, webContents: { getFocusedWebContents: () => page, getAllWebContents: () => [page] } });
+    const zoom = own ? { zoomIn: vi.fn(), zoomOut: vi.fn(), reset: vi.fn() } : null;
+    const view = Object.fromEntries(build("linux", { zoom }).find((entry) => entry.role === "viewMenu").submenu.filter((entry) => entry.id).map((entry) => [entry.id, entry]));
+    for (const item of [view.zoomIn, view.zoomInEquals, view.zoomOut]) item.click(item, made[0]);
+    expect(page.zoomLevel).toBe(0.5);
+    view.resetZoom.click(view.resetZoom, made[0]);
+    expect(page.zoomLevel).toBe(0);
+    if (zoom) expect(Object.values(zoom).flatMap((call) => call.mock.calls)).toEqual([]);
+    installPlacePage({ window: () => null });
+  });
+
+  it.each([["win32", true], ["linux", true], ["darwin", false]])("routes the View menu's zoom through the app's own zoom on %s, with the roles' keys", (platform, extra) => {
+    const zoom = { zoomIn: vi.fn(), zoomOut: vi.fn(), reset: vi.fn() };
+    const view = build(platform, { zoom }).find((entry) => entry.role === "viewMenu").submenu;
+    const items = view.filter((entry) => entry.click && ["Actual Size", "Zoom In", "Zoom Out"].includes(entry.label));
+    expect(items.map(({ label, accelerator, visible }) => ({ label, accelerator, ...(visible === false ? { visible } : {}) }))).toEqual([
+      { label: "Actual Size", accelerator: "CommandOrControl+0" },
+      { label: "Zoom In", accelerator: "CommandOrControl+Plus" },
+      ...(extra ? [{ label: "Zoom In", accelerator: "CommandOrControl+=", visible: false }] : []),
+      { label: "Zoom Out", accelerator: "CommandOrControl+-" },
+    ]);
+    expect(view.filter((entry) => ["resetZoom", "zoomIn", "zoomOut"].includes(entry.role))).toEqual([]);
+    const focused = { id: "focused window" };
+    for (const item of items) item.click(item, focused);
+    expect([zoom.reset.mock.calls, zoom.zoomIn.mock.calls, zoom.zoomOut.mock.calls]).toEqual([[[focused]], extra ? [[focused], [focused]] : [[focused]], [[focused]]]);
   });
 
   it("keeps Electron's English labels for every role item in English", () => {
@@ -290,7 +392,7 @@ describe("buildApplicationMenu", () => {
       toggleDevTools: "Toggle Developer Tools", resetZoom: "Actual Size", zoomIn: "Zoom In", zoomOut: "Zoom Out", togglefullscreen: "Toggle Full Screen",
       minimize: "Minimize", zoom: "Zoom", front: "Bring All to Front", about: "About OpenMausBot", hide: "Hide OpenMausBot", hideOthers: "Hide Others",
       unhide: "Show All", quit: "Quit OpenMausBot" };
-    for (const item of labelled(build("darwin")).filter((entry) => entry.role && !entry.role.endsWith("Menu"))) expect(item.label, item.role).toBe(english[item.role]);
+    for (const item of labelled(build("darwin")).filter((entry) => (entry.role ? !entry.role.endsWith("Menu") : Object.hasOwn(english, entry.id ?? "")))) expect(item.label, item.role ?? item.id).toBe(english[item.role ?? item.id]);
     expect(build("win32")[0].submenu[0].label).toBe("Exit");
     expect(build("linux")[0].submenu[0].label).toBe("Quit");
     expect(build("linux").find((entry) => entry.role === "windowMenu").submenu.at(-1).label).toBe("Close");

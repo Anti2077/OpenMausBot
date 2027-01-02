@@ -84,13 +84,15 @@ describe("a browser pick and its picture", () => {
   });
 
   it("a new pick's picture uploads into the message box and the pick keeps it", async () => {
-    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => (String(input).includes("/api/attachments")
-      ? Response.json({ path: "/uploads/heading.png", mime: "image/png", bytes: 3 }) : Response.json({}))));
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const { pathname, searchParams } = new URL(String(input), "http://localhost");
+      return Response.json(pathname === "/api/attachments" ? { path: `/uploads/${searchParams.get("uploadId")}.png`, mime: "image/png", bytes: 3 } : {});
+    }));
     restoreComposerDraft(draftId, { text: "", attachments: [] });
     flushSync(() => root.render(createElement(Composer, { bot })));
     const pick = { kind: "browser" as const, what: "area" as const, pageUrl: "http://localhost:5173/", title: "Ridge Trail", viewport: { width: 800, height: 600 }, rect: { x: 0, y: 0, width: 80, height: 40 } };
     expect(await givePick({ botId: bot.id, threadId: bot.threadId, draftId }, pick, new Blob(["png"], { type: "image/png" }))).toBe("given");
-    const chip = browserPicksFor(bot.threadId).at(-1)!;
+    const chip = browserPicksFor(bot.threadId).at(-1)! as { picture?: string };
     expect(chip.picture).toMatch(/^localhost-area-\w+\.png$/);
     expect(getDraftAttachments(localStorage, draftId).flatMap((each) => ("name" in each ? [each.name] : []))).toContain(chip.picture);
   });

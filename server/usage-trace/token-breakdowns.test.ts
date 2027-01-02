@@ -70,7 +70,16 @@ describe.each(["booked", "live"] as const)("%s trace token breakdowns", (source)
   });
 });
 
-it.each(["claude", "codex"])("keeps %s runtime breakdowns visible before and after booking", async (provider) => {
+it("lists the runs that end and begin while the record is read, and the others as they are after it", async () => {
+  const run = (turnId: string, startedAt: number, spans: StepSpan[] = []): LiveTurnView => ({ threadId: "chat", turnId, provider: "claude", startedAt, spans });
+  const step: StepSpan = { kind: "step", id: "step", threadId: "chat", turnId: "goes-on", startedAt: AT, tokens: baseTokens };
+  const live = [[run("ends", AT), run("goes-on", AT + 1)], [run("goes-on", AT + 1, [step]), run("begins", AT + 2)]];
+  const { service } = fixture(() => live.shift()!);
+  const { roots } = await service.list({ from: new Date(AT - 1_000), to: new Date(AT + 10_000) }, { offset: 0, limit: 50 }, () => true);
+  expect(roots.map(({ id, running, steps }) => [id, running, steps])).toEqual([["chat~begins", true, 0], ["chat~goes-on", true, 1], ["chat~ends", true, 0]]);
+});
+
+it.each(["claudeAgent", "codex"])("keeps %s runtime breakdowns visible before and after booking", async (provider) => {
   let recorder!: ReturnType<typeof createTraceRecorder>;
   const { dataDir, service } = fixture(() => recorder.liveTurns());
   recorder = createTraceRecorder({ dataDir, now: () => AT + 10_000 });
@@ -78,14 +87,14 @@ it.each(["claude", "codex"])("keeps %s runtime breakdowns visible before and aft
     eventId: `event-${ms}`, provider, threadId: "chat", turnId: "turn", createdAt: new Date(AT + ms).toISOString(), ...body,
   } as RuntimeEvent);
   observe(0, { type: "turn.started" });
-  if (provider === "claude") {
+  if (provider === "claudeAgent") {
     observe(100, { type: "thread.token-usage.updated", itemId: "first", input: 100, cachedInput: 50, output: 40, contextTokens: 130, reasoning: 3 });
     observe(200, { type: "thread.token-usage.updated", itemId: "second", input: 200, cachedInput: 70, output: 60, contextTokens: 250, reasoning: 7 });
   } else {
     observe(100, { type: "thread.token-usage.updated", input: 0, cachedInput: 0, output: 0, reasoning: 0 });
     observe(200, { type: "thread.token-usage.updated", input: 300, cachedInput: 120, output: 100, reasoning: 10 });
   }
-  const expected = { input: 300, cachedInput: 120, output: 100, reasoning: 10, ...(provider === "claude" ? { cacheWrite: 80 } : {}) };
+  const expected = { input: 300, cachedInput: 120, output: 100, reasoning: 10, ...(provider === "claudeAgent" ? { cacheWrite: 80 } : {}) };
   const before = await service.detail("chat~turn", AT, () => true);
   expect(before!.turns[0]!.tokens).toEqual(expected);
   expect(before!.turns[0]!.running).toBe(true);

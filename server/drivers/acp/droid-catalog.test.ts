@@ -73,7 +73,7 @@ describe("droid built-in catalog", () => {
     expect(parseDroidHelpModels("")).toBeNull();
   });
 
-  it("offers the installed CLI's catalog, custom models first", async () => {
+  it.each(["signed out", "no session models"])("offers help and custom models first when %s", async (state) => {
     ensureDirs();
     chmodSync(FAKE_CLI, 0o755);
     const home = scratch("omb-droid-catalog-");
@@ -84,9 +84,12 @@ describe("droid built-in catalog", () => {
       JSON.stringify({ customModels: [{ id: "custom:Local-0", displayName: "Local" }] }),
     );
     const instance = await DroidAgentDriver.create({
-      instanceId: "droid-cli-catalog",
+      instanceId: state === "signed out" ? "droid-cli-catalog" : "droid-empty-session",
       displayName: undefined,
-      environment: { HOME: home, USERPROFILE: home, FAKE_DROID_HELP: join(home, "help.txt") },
+      environment: {
+        HOME: home, USERPROFILE: home, FAKE_DROID_HELP: join(home, "help.txt"),
+        ...(state === "signed out" ? {} : { FACTORY_API_KEY: "test" }),
+      },
       enabled: true,
       config: { cli: FAKE_CLI, fullAuto: false },
     });
@@ -99,6 +102,36 @@ describe("droid built-in catalog", () => {
       expect(instance.models.options.find((o) => o.id === "claude-sonnet-5")?.variants?.map((v) => v.id))
         .toEqual(["off", "low", "medium", "high", "xhigh", "max"]);
       expect(instance.adapter.capabilities.modelVariants).toBe(true);
+    } finally {
+      await instance.dispose();
+    }
+  });
+
+  it("adds signed-in session models missing from help without replacing effort levels or exposing local injections", async () => {
+    ensureDirs();
+    chmodSync(FAKE_CLI, 0o755);
+    const home = scratch("omb-droid-session-");
+    writeFileSync(join(home, "help.txt"), HELP);
+    const instance = await DroidAgentDriver.create({
+      instanceId: "droid-session-catalog",
+      displayName: undefined,
+      environment: {
+        HOME: home, USERPROFILE: home, FACTORY_API_KEY: "test",
+        FAKE_DROID_HELP: join(home, "help.txt"),
+        FAKE_ACP_SESSION_MODELS: "claude-sonnet-5|Sonnet,claude-haiku-5-5|Haiku 5.5,custom:openmausbot-local|Local",
+      },
+      enabled: true,
+      config: { cli: FAKE_CLI, fullAuto: false },
+    });
+    try {
+      await instance.startupModelRefresh;
+      const options = instance.models.options;
+      expect(options).toContainEqual({ id: "claude-haiku-5-5", label: "Haiku 5.5" });
+      expect(options.filter((o) => o.id === "claude-sonnet-5")).toEqual([
+        { id: "claude-sonnet-5", label: "Sonnet 5", variants: levels("off", "low", "medium", "high", "xhigh", "max") },
+      ]);
+      expect(options.some((o) => o.id.startsWith("custom:"))).toBe(false);
+      expect(instance.models.default).toBe("claude-opus-5-5");
     } finally {
       await instance.dispose();
     }
@@ -146,11 +179,11 @@ describe("droid built-in catalog", () => {
       await instance.adapter.sendTurn({ threadId: "t-droid-effort", text: "go", model: "claude-sonnet-5", variant: "off" });
       await recorder.until((e) => e.type === "turn.completed");
       expect(JSON.parse(readFileSync(`${dump}.config.json`, "utf8"))).toEqual([
-        { method: "session/set_mode", params: { sessionId: "fake-acp-session", modeId: "normal" } },
         {
           method: "session/set_config_option",
           params: { sessionId: "fake-acp-session", configId: "model", value: "claude-sonnet-5" },
         },
+        { method: "session/set_mode", params: { sessionId: "fake-acp-session", modeId: "normal" } },
         {
           method: "session/set_config_option",
           params: { sessionId: "fake-acp-session", configId: "reasoning_effort", value: "off" },
@@ -195,6 +228,12 @@ describe("droid built-in catalog", () => {
   it("runs a picked model on a CLI that only offers session/set_model", async () => {
     process.env.FAKE_ACP_SESSION_MODELS = "claude-opus-5-5|Opus 5.5,claude-sonnet-5|Sonnet 5";
     const { end, calls } = await runDroidTurn("legacy", "claude-sonnet-5");
+    expect(end.type).toBe("turn.completed");
+    expect(calls).toContainEqual({ method: "session/set_model", params: { sessionId: "fake-acp-session", modelId: "claude-sonnet-5" } });
+  });
+
+  it("runs a picked model on a CLI that lists no models", async () => {
+    const { end, calls } = await runDroidTurn("unlisted", "claude-sonnet-5");
     expect(end.type).toBe("turn.completed");
     expect(calls).toContainEqual({ method: "session/set_model", params: { sessionId: "fake-acp-session", modelId: "claude-sonnet-5" } });
   });

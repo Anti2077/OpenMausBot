@@ -69,15 +69,62 @@ where they belong instead of adding new places.
   A third, by the owner's call: **Chat text size** in Appearance (Small, Medium
   or Large, on this device), in either mode. Medium is the default and draws
   today's 15 / 22px.
+  One row in Features is not a plain switch: **Suggestions from your bots** is
+  Off, Fewer, Normal or More, and Off until the person chooses. Under **Watch
+  apps for me**, while it is on, is a row per watched account with Stop, and one
+  per account a bot could watch with Start watching.
 - **No new asks.** No new permission asks, approval cards, confirm dialogs,
   nags or waits that interrupt the person, and no default below Full access.
   A bot gets on with the work; a change that needs undoing gets **Undo**.
+  A bot's own suggestion is not an ask. It is one card in the chat with the work
+  already prepared, and nothing waits on it. It never sends, buys or changes
+  anything by itself. It comes only while **Suggestions from your bots** is on,
+  at most 2 a week, 1 a day or 3 a day by the level the person chose, plus at
+  most 2 urgent ones a day. An unanswered card is not sent again, though an urgent
+  one may follow when the same matter comes due. After 14 days with two or more
+  cards and no answer, they stop. It
+  gets no badge, count or header widget of its own; its chat is marked unread
+  like any other. A bot's offer to watch an app is one card too, while **Watch
+  apps for me** is on: once per bot and app, after a finished turn, with no
+  notification.
 - **Bots set themselves up.** A new bot asks its questions in chat
   (`/setup`). Don't add form fields for things the bot can learn by asking.
 - **Simple mode comes first.** It is the default for new installs. Design the
   Simple version, then decide what Advanced adds (see [section 13](#13-simple-and-advanced-mode)).
 - **Don't hide everyday features.** A thing most people use must be reachable
   in two clicks from the chat in Simple mode.
+
+### The team layout
+
+A Team Cloud in Simple mode has its own layout: one list, one chat, one control.
+**Settings → Features → Simple team layout** switches it off for a team, and
+Advanced mode has the full app. Where another rule here says otherwise, this
+part wins for those screens (`src/components/team/`).
+
+- **One list.** The person's own MausBot, then everyone and every bot they talk
+  to, the newest first. No headings, tabs, filters or badges. Search and New at
+  the top, the person and Apps at the bottom.
+- **One control in a chat's header:** who can use the bot (Share or Private).
+  The name in the middle opens a menu with everything else about the chat.
+- **A new thing starts in a menu or in the bot's settings,** and only when a
+  team needs it most weeks; anything rarer stays in Advanced. Never a new button
+  at rest, and no banner, card, tip or welcome page over a chat.
+- **One dialog, one question** (`Sheet`): a centred title and at most one
+  action. Choices that can be taken back save as they are made, with Done to
+  close.
+- **Say who reads it, and never less than the truth.** Whoever else reads a
+  conversation stands beside its name. "Private" and "only you" appear only
+  where the server says so (`sideOfThread` in `src/state/team-side.ts`).
+- **What waits for a person waits in one place:** their MausBot's chat, whose
+  row says what it is.
+- **Blue means unread** and nothing else. The one filled button of a screen is
+  ink on the page's own colour.
+- **Sizes come from `look.ts`,** not from a screen: round buttons are 36px, 10px
+  apart and 16px from the edge; list rows are 54px with a 36px face, 12px before
+  the text and a 12px radius, a 15/20px name over a 14/20px grey line; the header
+  is 60px with a 40px pill; a column beside the chat is 360px with 44px rows; a
+  page is 640px wide; a dialog is 440px with a 14px radius, 30px sides and a 56px
+  foot.
 
 ## 3. Colour
 
@@ -138,7 +185,7 @@ are never tracked. Titles of 17px and up keep `tracking-[-0.01em]`.
 | Body, rows, menu rows (`MENU_ROW`) | 13 / 18px | 415 | `ink` or `ink-secondary` |
 | Names in lists (bots in the sidebar 14 / 20px) | 13 / 18px | 500 | `ink` |
 | Sidebar group labels ("Bots", "Tools") | 13 / 18px | 415 | `ink-secondary` |
-| Department headings in the sidebar | 15 / 20px | 600 | `ink` |
+| Department headings in the sidebar | 13 / 18px | 415 | `ink-secondary` |
 | Sidebar places (the rows under "Tools") | 14 / 20px | 415 | `ink` |
 | Pinned bot captions | 12 / 16px | 415 | `ink` |
 | Speaker names in transcripts (people and bots) | 13px | 600 | bot colour, else `ink-secondary` |
@@ -203,10 +250,9 @@ element's job and never a pixel value:
   36px avatar; every row hovers at `bg-ink/[0.06]`. The sidebar is 280px wide
   in both modes; pinned bots are 95 × 92px tiles with a 60px avatar. Pinned
   pages never join them: a bot's pages are in its bot panel's Library tab.
-- **A department's heading is the landmark of a long list.** It leads with an
-  18px folder that is open while its rows show and closed once collapsed. In
-  Simple it is a 36px line with 12px of space above it, and the folder sits in
-  the avatar column, so the name lines up with the bot names under it.
+- **Folder headings** keep the same 13px label, 16px folder and 30px row
+  in both modes, open or closed. Touch rows grow to 40px. Show actions on
+  hover, keyboard focus and touch. Keep 4px between 54px bot rows.
 - **A room is a feed of its threads** (no switch; a home older than 0.1.181,
   which lacks the feed's routes, keeps the single transcript). Each row is a
   thread's first line, its reply count, who replied and when; a row, a room
@@ -226,6 +272,12 @@ element's job and never a pixel value:
   time; one with news stays a row, and a new line opens it again. The header is plain
   words, so the feed is masked under it. Below 768px the room is today's single
   transcript.
+  The thread beside the feed has **Topics** at the start of its header: a drawer
+  that slides in over the thread and lists the room's threads newest first, as
+  the feed's rows with only the last reply, their marks, folds and work statuses
+  but no menu. Picking one switches the thread beside the feed (its own draft
+  waits in its composer); Escape or a click outside closes it. The feed stays the
+  room's home: a room click never opens the drawer.
 - **The sidebar stays open beside a side panel** while the chat keeps 440px:
   from 1040px with a 320px panel (a room, Simple's inbox, Notifications), from
   1280px with a wider one. Narrower, it folds to its avatars.
@@ -267,13 +319,14 @@ element's job and never a pixel value:
   hand-drawn SVGs for things Lucide has. Product marks (the Maus, third-party
   logos) are the exception.
 - **Sizes:** 16px in menus, rows and toolbars, and in every 36px or 28px
-  button; 14px next to 12–13px text; 12px for disclosure chevrons; 18px for
-  the folder beside a department's 15px heading.
+  button; 14px next to 12–13px text; 14px for sidebar disclosure chevrons and
+  16px for department folders. Other disclosure chevrons are 12px.
 - **Don't set `strokeWidth`.** The stylesheet draws every Lucide icon at 1.9,
   menus included. The only exceptions are a glyph on a filled control (the
   send arrow) and deliberately heavy marks (a check, a filled badge).
 - **Icons are bare.** Don't put them in tinted squares or circles. A bot's
-  avatar is the only mark that gets a plate.
+  avatar is bare too: an uploaded picture gets its shape and no plate, so a
+  transparent one sits on the page as the mascots do.
 - **Decorative icons get `aria-hidden="true"`.** An icon-only button needs an
   `aria-label`, and a `title` when its meaning isn't obvious.
 - **One icon, one meaning.** If an icon already means something in the app,
@@ -330,7 +383,7 @@ and use it everywhere, rather than styling a one-off.
 | A chip or pill | `.ui-chip` (static), `.ui-pill` (clickable) |
 | A menu | `MENU_SHEET`, `MENU_ROW`, `MENU_LABEL`, `MENU_SEPARATOR`, `MENU_META` and the rest of `src/components/menu-recipe.ts`; `SidebarPopoverMenu` for anchored menus; `useMenuMotion` |
 | A dropdown | `Select` from `src/components/Select.tsx`; never a native `<select>`. With a mouse or trackpad it opens the app's rounded menu (`MENU_SHEET`), on a touch screen the platform's picker. Write `<option>` and `<optgroup>` children and read `event.target.value` as on a native select; tests pick with `pickOption` from `src/testing/select.ts` |
-| A dialog | `.ui-modal`; `useModalDialog` for the focus trap, Escape and returning focus |
+| A dialog | `.ui-modal`; `useModalDialog` for the focus trap, Escape and returning focus; `useScrimClose` on its scrim when people write in it, so a stray click keeps their text |
 | A confirmation | Don't add one (see [section 2](#2-where-things-go)). Existing ones use `ConfirmDialog` |
 | Closing on Escape or outside click | `usePopoverDismiss` |
 | A switch | `Switch` from `src/components/SettingsPrimitives.tsx` |
@@ -435,6 +488,9 @@ on. Simple is the default for new installs.
   the field on its own line with a footer row under it, and the model and
   effort picker sits in that footer, next to the + menu both modes share.
 - **Switching modes never loses data.**
+- **A team's Simple mode is [its own layout](#the-team-layout).** What it leaves
+  out (departments, coordination, per-bot limits, tool allowlists, the team map)
+  is in Advanced, and works on underneath: a rule set there still holds.
 
 ## 14. Accessibility
 

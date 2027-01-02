@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ensureDirs, NATIVE_DIR } from "../config.ts";
+import { flushNativeLog } from "./native.ts";
 import type { ProviderInstance, SendTurnInput } from "../contracts.ts";
 import { forgetKey, keyRejected } from "../key-rejections.ts";
 import { removeTempDir } from "../testing/cleanup.ts";
@@ -231,6 +232,22 @@ describe("the Responses request", () => {
 });
 
 describe("a model that refuses tools over Chat Completions, at OpenAI's address", () => {
+  it("preserves a maximum-length tool-call ID through the shared Responses parser and next request", async () => {
+    const id = "call_" + "x".repeat(8_187);
+    const call = callItem("audit_write", '{"name":"receipt","value":"done"}', id);
+    const f = await fixture((request, response, nth) => {
+      if (request.path.endsWith("/chat/completions")) return reject(response, 400, refusalOf(MODEL));
+      if (nth === 2) events(response, [created, done(call), completed([call])]);
+      else answer(response);
+    });
+    const { end, events: seen } = await f.turn();
+    expect(end).toMatchObject({ ok: true });
+    expect(f.paths()).toEqual(["/v1/chat/completions", "/v1/responses", "/v1/responses"]);
+    expect(f.calls[2]!.body.input).toContainEqual(call);
+    expect(f.calls[2]!.body.input).toContainEqual({ type: "function_call_output", call_id: id, output: expect.stringContaining("Stored.") });
+    expect(seen.filter((event) => (event.type === "item.started" || event.type === "item.completed") && event.itemType === "tool").map((event) => event.itemId)).toEqual([id, id]);
+  });
+
   it("keeps accepting a complete final Responses line without a blank separator", async () => {
     const f = await fixture((call, response) => {
       if (call.path.endsWith("/chat/completions")) return reject(response, 400, refusalOf(MODEL));
@@ -491,6 +508,7 @@ describe("tool rounds over Responses", () => {
     });
     const { events: seen } = await f.turn();
     expect(JSON.stringify(seen)).not.toContain("sealed-");
+    await flushNativeLog(f.threadId);
     expect(readFileSync(join(NATIVE_DIR, `${f.threadId}.ndjson`), "utf8")).not.toContain("sealed-");
     expect(JSON.stringify(f.calls[2]!.body)).toContain("sealed-rs_1");
     expect(JSON.stringify(f.calls[2]!.body)).not.toContain("partial");
@@ -613,6 +631,34 @@ describe("what Responses can answer", () => {
     expect(textOf(seen, "assistant_text")).toBe("Half and half.");
   });
 
+  it("continues a reasoning-only incomplete response and replays its reasoning item", async () => {
+    let responses = 0;
+    const f = await fixture(onResponses((response) => {
+      responses += 1;
+      if (responses === 1) {
+        const reasoning = reasoningItem();
+        events(response, [
+          created,
+          { type: "response.reasoning_summary_text.delta", item_id: "rs_1", output_index: 0, summary_index: 0, delta: "Thinking it over." },
+          done(reasoning, 0),
+          { type: "response.incomplete", response: { status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, output: [reasoning], usage } },
+        ]);
+        return;
+      }
+      answer(response, "Done.");
+    }));
+    const { end, events: seen } = await f.turn();
+    expect(end).toMatchObject({ ok: true });
+    const continuation = f.calls.at(-1)!;
+    expect(continuation.body.input.filter((item: any) => item.type === "reasoning")).toEqual([reasoningItem()]);
+    expect(continuation.body.input.at(-1)).toEqual({
+      role: "user",
+      content: "[OpenMausBot: your reply was cut at the output limit. Continue exactly where you stopped.]",
+    });
+    expect(textOf(seen, "assistant_text")).toBe("Done.");
+    expect(textOf(seen, "reasoning_text")).toBe("Thinking it over.");
+  });
+
   it("replays a cut message when only its reasoning item finished", async () => {
     let responses = 0;
     const f = await fixture(onResponses((response) => {
@@ -671,12 +717,29 @@ describe("what Responses can answer", () => {
   it.each([
     ["response.failed", { type: "response.failed", response: { status: "failed", error: { code: "server_error", message: "The server had an error." } } }, "upstream HTTP 500: The server had an error. (server_error)"],
     ["response.failed rate limit", { type: "response.failed", response: { status: "failed", error: { code: "rate_limit_exceeded", message: "Rate limit reached." } } }, "upstream HTTP 429: Rate limit reached. (rate_limit_exceeded)"],
+    ["a nested error", { type: "error", error: { code: "invalid_prompt", message: "Invalid prompt." } }, "upstream HTTP 400: Invalid prompt. (invalid_prompt)"],
     ["an error event", { type: "error", code: "invalid_prompt", message: "Invalid prompt.", param: null }, "upstream HTTP 400: Invalid prompt. (invalid_prompt)"],
   ])("reads %s as the failure Chat Completions would report", async (_name, frame, expected) => {
     const f = await fixture(onResponses((response) => events(response, [created, frame])));
     const { end, events: seen } = await f.turn();
     expect(end).toMatchObject({ ok: false });
     expect(failureOf(seen)).toBe(expected);
+  });
+
+  it.each([
+    { type: "response.failed", response: { status: "failed", error: { code: "overloaded", message: "Try again later." } } },
+    { type: "error", code: "server_is_overloaded", message: "Try again later." },
+    { type: "error", error: { code: "server_error", message: "Try again later." } },
+  ])("retries a temporary $type before any output", async (frame) => {
+    const f = await fixture(onResponses((response, nth) => {
+      if (nth === 2) return events(response, [created, frame]);
+      answer(response);
+    }));
+    const { end, events: seen } = await f.turn();
+    expect(end).toMatchObject({ ok: true });
+    expect(f.paths()).toEqual(["/v1/chat/completions", "/v1/responses", "/v1/responses"]);
+    expect(seen.filter((event) => event.type === "turn.retrying")).toHaveLength(1);
+    expect(textOf(seen, "assistant_text")).toBe("All done.");
   });
 
   it("marks a really rejected key and does not fall back", async () => {

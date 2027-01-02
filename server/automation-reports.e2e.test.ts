@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, it } from "vitest";
+import { afterAll, afterEach, expect, it } from "vitest";
 
 import { widgetActions, type WidgetRoot } from "../shared/widget.ts";
 import { launchVerificationServer, runControlOmb, type VerificationServer } from "../scripts/control-omb.ts";
@@ -13,26 +13,35 @@ import { launchRestartableServer } from "./testing/restartable-server.ts";
 import { openSse, type SseRecorder } from "./testing/sse.ts";
 
 let fixture: VerificationServer | undefined;
+/** The server of the tests that ask for no environment of their own: each makes its own bots there and leaves none. */
+let shared: VerificationServer | undefined;
 let events: SseRecorder | undefined;
 let broker: Socket | undefined;
+const close = async (server: VerificationServer | undefined) => {
+  if (server) console.info(JSON.stringify({ logPath: server.info.logPath }));
+  await server?.close();
+};
 afterEach(async () => {
   broker?.destroy();
   events?.close();
-  if (fixture) {
-    console.info(JSON.stringify({ logPath: fixture.info.logPath }));
-    await fixture.close();
+  await close(fixture);
+  if (shared) {
+    const { url } = shared.info;
+    const { bots } = await (await fetch(`${url}/api/bots`)).json() as { bots: { id: string }[] };
+    for (const { id } of bots) await fetch(`${url}/api/bots/${id}`, { method: "DELETE", headers: { origin: url } });
   }
   fixture = events = broker = undefined;
 });
+afterAll(() => close(shared));
 
 type ScriptEntry = {
   key: string; match: string[]; reply: string; repeat?: boolean; gateFile?: string; expectContextIncludes?: string[]; fail?: boolean;
   steps?: Array<{ tool: string; arguments: Record<string, unknown> }>;
 };
 
-async function server(env: NodeJS.ProcessEnv = {}) {
-  fixture = await launchVerificationServer({ ...process.env, ...env }, undefined, undefined, undefined, undefined, { scripted: true });
-  const { url, dataDir } = fixture.info;
+async function server(env?: NodeJS.ProcessEnv) {
+  const launch = () => launchVerificationServer({ ...process.env, ...env }, undefined, undefined, undefined, undefined, { scripted: true });
+  const { url, dataDir } = (env ? fixture = await launch() : shared ??= await launch()).info;
   const api = async (method: string, path: string, body?: unknown, status?: number) => {
     const response = await fetch(`${url}${path}`, {
       method, headers: { "content-type": "application/json", origin: url },
@@ -47,6 +56,7 @@ async function server(env: NodeJS.ProcessEnv = {}) {
   const { bot } = await cli("new-bot", "--name", "Pepper");
   const main = bot.activeTaskId as string;
   const planPath = join(dataDir, "room-plan.json");
+  const gate = join(dataDir, `finish-${bot.id}`);
   const script = (entries: ScriptEntry[], others: Record<string, ScriptEntry[]> = {}) => writeFileSync(planPath, JSON.stringify(
     Object.fromEntries(Object.entries({ [bot.id]: entries, ...others }).map(([id, each]) => [id, { script: each }]))));
   events = await openSse(`${url}/api/events`, { origin: url });
@@ -70,12 +80,12 @@ async function server(env: NodeJS.ProcessEnv = {}) {
     .map(async (task: any) => (await messages(task.threadId)).filter((message) => threadIds.includes(message.threadRef?.threadId))))).flat();
   /** Whether the turn the script answered with `key` was told that only its last reply leaves the run. */
   const toldOnlyReplyLeaves = (key: string) => {
-    const turns = readFileSync(`${planPath}.evidence.jsonl`, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { planKey?: string; system?: string; prompt?: unknown });
-    const turn = turns.find((candidate) => candidate.planKey === key);
+    const turns = readFileSync(`${planPath}.evidence.jsonl`, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { botId: string; planKey?: string; system?: string; prompt?: unknown });
+    const turn = turns.find((candidate) => candidate.botId === bot.id && candidate.planKey === key);
     expect(turn, `no turn answered with ${key}`).toBeTruthy();
     return `${turn!.system}\n${JSON.stringify(turn!.prompt)}`.includes(AUTOMATION_REPLY_PROMPT.trim());
   };
-  return { url, dataDir, api, cli, bot, main, script, messages, lines, runs, run, routine, runNow, settled, reported, savedBot, notified, header, chiefRows, toldOnlyReplyLeaves };
+  return { url, dataDir, api, cli, bot, main, gate, script, messages, lines, runs, run, routine, runNow, settled, reported, savedBot, notified, header, chiefRows, toldOnlyReplyLeaves };
 }
 
 /** The run's permission broker, reached the way the CLI's proxy reaches it; what it answers lands in the returned list. */
@@ -99,6 +109,40 @@ async function brokerOf(s: Awaited<ReturnType<typeof server>>, threadId: string)
   });
   return answers;
 }
+
+it("keeps a watch baseline in the routine and delivers only the change to the selected chat", async () => {
+  const s = await server();
+  const name = "Watch campsite rates";
+  const source = "https://www.nps.gov/yose/planyourvisit/campgrounds.htm";
+  const match = [s.header(name), source];
+  const snapshot = "Tamarack Flat costs USD 24.";
+  const change = "Test price changed from USD 24 to USD 28.";
+  s.script([
+    { key: "baseline", match, reply: snapshot + "\nNOTHING NEW" },
+    { key: "unchanged", match, reply: snapshot + "\nNOTHING NEW" },
+    { key: "changed", match, reply: change },
+  ]);
+  const { routine } = await s.api("POST", "/api/routines", {
+    name, prompt: `Check ${source} for changes.`, botId: s.bot.id, resultsThreadId: s.main,
+    enabled: false, sameConversation: true, target: "bot", runOn: "maus",
+    schedule: { type: "daily", weekdays: [0, 1, 2, 3, 4, 5, 6], time: "09:00" },
+  }, 201);
+  const threads = new Set<string>();
+  for (const state of ["quiet", "quiet", "posted"]) {
+    const id = await s.runNow(routine.id);
+    await s.settled(id);
+    await s.reported(id, state);
+    const run = await s.run(id);
+    expect(run.threadId).toBeTruthy();
+    expect(run.threadId).not.toBe(s.main);
+    threads.add(run.threadId);
+    if (state === "quiet") expect(await s.lines()).toEqual([]);
+  }
+  expect(threads.size).toBe(1);
+  expect(await s.lines()).toEqual([expect.objectContaining({ text: change })]);
+  await expect.poll(() => s.notified().filter((notice) => notice.kind === "done"), { timeout: 10_000 })
+    .toEqual([expect.objectContaining({ threadId: s.main, body: `${name}: ${change}` })]);
+}, 120_000);
 
 it("reports each run into the main chat as the bot's own line, writes nothing for a quiet run, and keeps every run one click away", async () => {
   const s = await server();
@@ -177,9 +221,8 @@ it("opens a file a run linked in its report from the chat it reported to", async
 
 it("holds a report while the person's own turn runs in the main chat, never delays that turn, and writes it once right after", async () => {
   const s = await server();
-  const gate = join(s.dataDir, "finish-person-turn");
   s.script([
-    { key: "person", match: ["Draft the weekly update."], reply: "Here is the weekly update draft.", gateFile: gate },
+    { key: "person", match: ["Draft the weekly update."], reply: "Here is the weekly update draft.", gateFile: s.gate },
     { key: "run", match: [s.header("Inbox watch")], reply: "Acme replied." },
   ]);
   const routineId = await s.routine("Inbox watch");
@@ -190,7 +233,7 @@ it("holds a report while the person's own turn runs in the main chat, never dela
   await s.reported(id, "pending");
   expect(await s.lines()).toEqual([]);
   expect((await s.savedBot()).tasks.find((task: any) => task.threadId === s.main)?.busy).toBe(true);
-  writeFileSync(gate, "done");
+  writeFileSync(s.gate, "done");
   await s.reported(id, "posted");
   const transcript = (await s.messages(s.main)).filter((message) => message.role === "user" || message.kind === "text");
   expect(transcript.slice(-3).map((message) => [message.role, message.text, Boolean(message.automation)])).toEqual([
@@ -205,8 +248,7 @@ it("holds a report while the person's own turn runs in the main chat, never dela
 
 it("copies a question a run waits on into the main chat, and the answer given there carries the run on", async () => {
   const s = await server();
-  const gate = join(s.dataDir, "finish-run");
-  s.script([{ key: "run", match: [s.header("Inbox watch")], reply: "Used the Work account: two new orders.", gateFile: gate }]);
+  s.script([{ key: "run", match: [s.header("Inbox watch")], reply: "Used the Work account: two new orders.", gateFile: s.gate }]);
   const routineId = await s.routine("Inbox watch");
   const id = await s.runNow(routineId);
   await s.settled(id, "running");
@@ -229,7 +271,7 @@ it("copies a question a run waits on into the main chat, and the answer given th
     return [settledCopy?.card?.answered, settledCopy?.automation?.needsYou];
   }, { timeout: 20_000 }).toEqual(["answer", undefined]);
   expect((await s.messages(threadId)).find((message) => message.id === original.id)?.card?.answered).toBeTruthy();
-  writeFileSync(gate, "done");
+  writeFileSync(s.gate, "done");
   await s.reported(id, "posted");
   expect((await s.lines()).map((line) => [line.kind, line.text ?? line.card?.subtitle])).toEqual([
     ["options", copy.card.subtitle],
@@ -315,8 +357,7 @@ it("takes a 👍 on a run's question in the chat as the answer, with that report
 
 it("answers the run itself when the person gives a 👍 to the copy of the question it waits on", async () => {
   const s = await server();
-  const gate = join(s.dataDir, "finish-run");
-  s.script([{ key: "run", match: [s.header("Inbox watch")], reply: "Checked the Work account: two new orders.", gateFile: gate }]);
+  s.script([{ key: "run", match: [s.header("Inbox watch")], reply: "Checked the Work account: two new orders.", gateFile: s.gate }]);
   const id = await s.runNow(await s.routine("Inbox watch"));
   await s.settled(id, "running");
   const answers = await brokerOf(s, (await s.run(id)).threadId);
@@ -326,7 +367,7 @@ it("answers the run itself when the person gives a 👍 to the copy of the quest
   expect(await s.api("POST", `/api/threads/${s.main}/messages/${copy.id}/reactions`, { emoji: "👍", on: true })).toMatchObject({ delivery: "answered" });
   await expect.poll(() => answers.find((answer) => answer.id === "work-account"), { timeout: 20_000 }).toMatchObject({ t: "answer", ok: true });
   await s.settled(id, "running");
-  writeFileSync(gate, "done");
+  writeFileSync(s.gate, "done");
   await s.reported(id, "posted");
   expect((await s.lines()).map((line) => line.text ?? line.card?.subtitle).at(-1)).toBe("Checked the Work account: two new orders.");
 }, 120_000);
@@ -408,12 +449,11 @@ it("still reports the person's own failed turn in a chat a run once continued", 
 it("does not take a person's failed turn in a run's conversation for the run's own while the run waits on a teammate", async () => {
   const s = await server();
   const { bot: sam } = await s.cli("new-bot", "--name", "Sam");
-  const samGate = join(s.dataDir, "sam-counts");
   s.script([
     { key: "run", match: [s.header("Stock check")], steps: [{ tool: "coordinate_bots", arguments: { bot_ids: [sam.id], message: "Count the boxes in stock." } }], reply: "Asked Sam to count the stock." },
     { key: "person", match: ["Any news?"], reply: "never", fail: true },
     { key: "resume", match: ["42 boxes"], reply: "We have 42 boxes in stock." },
-  ], { [sam.id]: [{ key: "count", match: ["Count the boxes in stock."], reply: "Counted 42 boxes.", gateFile: samGate }] });
+  ], { [sam.id]: [{ key: "count", match: ["Count the boxes in stock."], reply: "Counted 42 boxes.", gateFile: s.gate }] });
   const id = await s.runNow(await s.routine("Stock check"));
   await s.settled(id, "waiting");
   const { threadId } = await s.run(id);
@@ -424,7 +464,7 @@ it("does not take a person's failed turn in a run's conversation for the run's o
   expect(await s.run(id)).toMatchObject({ status: "waiting" });
   expect((await s.run(id)).error).toBeUndefined();
   expect(await s.lines()).toEqual([]);
-  writeFileSync(samGate, "done");
+  writeFileSync(s.gate, "done");
   await s.settled(id);
   await s.reported(id, "posted");
   expect((await s.lines()).map((line) => line.text)).toEqual(["We have 42 boxes in stock."]);
@@ -479,6 +519,90 @@ it("tells the main chat about a run missed while the computer was off, which has
       .filter((message: any) => message.routineRun?.runId === missed.id).map((message: any) => message.routineRun.status), { timeout: 10_000 }).toEqual(["missed"]);
     const task = (await api("GET", "/api/bots")).bots.find((each: any) => each.id === bot.id).tasks.find((each: any) => each.threadId === main);
     expect(task.unread).toBe(true);
+  } finally {
+    await restartable.close();
+  }
+}, 120_000);
+
+it("keeps a scheduled alert and a kept reply when held reports recover after a real restart", async () => {
+  const restartable = await launchRestartableServer({ scripted: true });
+  const api = async (method: string, path: string, body?: unknown) => (await fetch(`${restartable.url}${path}`, {
+    method, headers: { "content-type": "application/json", origin: restartable.url }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  })).json() as Promise<any>;
+  const gate = join(restartable.dataDir, "person-turn-done");
+  try {
+    const { bot } = await runControlOmb(["new-bot", "--name", "Pepper", "--url", restartable.url]) as any;
+    const main = bot.activeTaskId as string;
+    const alert = "Acme replied: the invoice is due Friday.";
+    const kept = "The full plan: dentist at 4, groceries after.";
+    writeFileSync(restartable.planPath, JSON.stringify({ [bot.id]: { script: [
+      { key: "person", match: ["Draft the weekly update."], reply: "Here is the weekly update draft.", gateFile: gate },
+      { key: "a", match: ["Do the Morning alert check."], reply: alert },
+      { key: "b", match: ["Do the Morning alert check."], reply: "NOTHING NEW" },
+      { key: "c", match: ["Do the Kept report check."], reply: kept },
+    ] } }));
+    const messages = async () => (await api("GET", `/api/threads/${main}/messages?limit=200`)).messages as any[];
+    const lines = async () => (await messages()).filter((message) => message.automation);
+    const routines = async () => (await api("GET", "/api/routines")).routines as any[];
+    const runs = async () => (await api("GET", "/api/routines")).runs as any[];
+    const run = async (id: string) => (await runs()).find((candidate) => candidate.id === id);
+    const settled = (id: string) => expect.poll(async () => (await run(id))?.status, { timeout: 30_000 }).toBe("completed");
+    const reported = (id: string, state: string) => expect.poll(async () => (await run(id))?.report?.state, { timeout: 30_000 }).toBe(state);
+
+    // The person's turn keeps the main chat busy so reports wait until after the restart.
+    await runControlOmb(["send", "--bot", bot.id, "--task", main, "--text", "Draft the weekly update.", "--url", restartable.url]);
+    await expect.poll(async () => (await api("GET", "/api/bots")).bots.find((each: any) => each.id === bot.id).tasks
+      .find((each: any) => each.threadId === main)?.busy, { timeout: 20_000 }).toBe(true);
+    const { routine: first } = await api("POST", "/api/routines", {
+      name: "Morning alert", prompt: "Do the Morning alert check.", botId: bot.id, resultsThreadId: main,
+      pauseAfterFiring: true, sameConversation: true,
+      schedule: { type: "interval", everyMinutes: 5, anchorAt: Date.now() + 1_000 },
+    });
+    await expect.poll(async () => (await runs()).find((candidate) => candidate.routineId === first.id)?.id, { timeout: 30_000 }).toEqual(expect.any(String));
+    const aId = (await runs()).find((candidate) => candidate.routineId === first.id).id as string;
+    await settled(aId);
+    expect(await run(aId)).toMatchObject({ triggerSource: "schedule" });
+    await reported(aId, "pending");
+    const file = join(restartable.dataDir, "routines.json");
+    await expect.poll(() => JSON.parse(readFileSync(file, "utf8")).runs.find((candidate: any) => candidate.id === aId)?.report?.replyId,
+      { timeout: 10_000 }).toEqual(expect.any(String));
+    expect(JSON.parse(readFileSync(file, "utf8")).runs.find((candidate: any) => candidate.id === aId).report)
+      .toEqual({ state: "pending", replyId: expect.any(String) });
+
+    const { run: b } = await api("POST", `/api/routines/${first.id}/run`, undefined);
+    await settled(b.id);
+    await reported(b.id, "quiet");
+    expect((await run(b.id)).threadId).toBe((await run(aId)).threadId);
+
+    const { routine: second } = await api("POST", "/api/routines", {
+      name: "Kept report", prompt: "Do the Kept report check.", botId: bot.id, resultsThreadId: main,
+      enabled: false, sameConversation: false,
+      schedule: { type: "interval", everyMinutes: 60, anchorAt: Date.now() + 3_600_000 },
+    });
+    const { run: c } = await api("POST", `/api/routines/${second.id}/run`, undefined);
+    await settled(c.id);
+    await reported(c.id, "pending");
+    expect(await lines()).toEqual([]);
+
+    await restartable.stop();
+    const saved = JSON.parse(readFileSync(file, "utf8"));
+    const cSaved = saved.runs.find((candidate: any) => candidate.id === c.id);
+    expect(cSaved.report.state).toBe("pending");
+    // A real refused room post is not needed: its saved delivery and keep marks are what a restart restores.
+    cSaved.report.postedElsewhere = true;
+    cSaved.report.replyKept = true;
+    writeFileSync(file, JSON.stringify(saved));
+    await restartable.start();
+
+    await expect.poll(async () => (await messages()).filter((message) => message.text === alert).length, { timeout: 30_000 }).toBe(1);
+    await expect.poll(async () => (await run(aId))?.report?.state, { timeout: 30_000 }).toBe("posted");
+    const [aLine] = (await messages()).filter((message) => message.text === alert);
+    expect((await run(aId)).report).toEqual({ state: "posted", threadId: main, messageId: aLine.id });
+    await expect.poll(async () => (await routines()).find((candidate) => candidate.id === first.id)?.enabled, { timeout: 30_000 }).toBe(false);
+    expect((await routines()).find((candidate) => candidate.id === first.id)).toMatchObject({ enabled: false, pausedAfterFiringAt: expect.any(Number) });
+    await expect.poll(async () => (await messages()).filter((message) => message.text === kept).length, { timeout: 30_000 }).toBe(1);
+    expect((await messages()).filter((message) => message.text === alert)).toHaveLength(1);
+    expect((await messages()).filter((message) => message.text === kept)).toHaveLength(1);
   } finally {
     await restartable.close();
   }

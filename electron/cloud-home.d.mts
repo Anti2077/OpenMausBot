@@ -22,6 +22,8 @@ export interface CloudMachine {
   operation?: import("./cloud-operation.mjs").CloudOperation;
   /** The Admin lets this account's computer move to it now (its `moves` gate). */
   moves?: true;
+  /** The Admin lets this account move single bots to it (its `botMoves` gate, of its own): never a move of everything. */
+  botMoves?: true;
   /** It ended (a trial not paid, a plan cancelled) and the Admin still holds it until it is deleted. `homecoming`: the one
    * computer its things come home to (its installation id and name), among those whose move is done; every other computer
    * keeps its own copy. Absent while none can be chosen: every computer comes home. */
@@ -105,7 +107,10 @@ export interface CloudPlanAllowances {
 }
 /** One plan OpenMausBot Cloud sells: its monthly price before tax in US cents,
  * and its free trial's days when it comes with one. */
-export interface CloudOfferPlan { tier: string; label?: string; amount: number; allowances?: CloudPlanAllowances; trialDays?: number }
+export interface CloudOfferPlan { tier: string; label?: string; amount: number; allowances?: CloudPlanAllowances; trialDays?: number;
+  /** Adding another Cloud, from an Admin that doesn't say what adding this team plan starts (cloud-rail.mjs `addPlans`): its
+   * trial and today's charge are not known here, so neither is said. */
+  trialUnknown?: true }
 /** What someone may buy now: the session's `offer` (signed in), or the public
  * config (signed out). The trial's extras come only with a trial; money-back
  * only when the Admin offers it to this person. */
@@ -126,7 +131,6 @@ export interface CloudHomeTarget { origin: string; grant: CloudHomeGrant | null 
 export interface CloudPlanDisk { maxBytes: number; volumeBytes?: number; startBytes?: number; largest?: true }
 export interface RememberedCloudHome { accountId: string; origin: string }
 export declare const CLOUD_HOME_NAME: string;
-export declare const CLOUD_MACHINE_STATUSES: readonly CloudMachineStatus[];
 export declare const CLOUD_MACHINE_CONNECTABLE: readonly CloudMachineStatus[];
 export declare const CLOUD_SETUP_STEPS: readonly CloudSetupStep[];
 export declare const CLOUD_UNREACHABLE_CAUSES: readonly CloudUnreachableCause[];

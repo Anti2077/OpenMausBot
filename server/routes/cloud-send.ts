@@ -12,6 +12,8 @@ import { botAvatarUrlSchema } from "../../shared/bot-avatar.ts";
 import { readAttachment } from "../attachments.ts";
 import { arrivedRoute, automationsOffRoute, homeRoute } from "../cloud-send-arrived.ts";
 import { moveFilesRoute } from "../cloud-send-files.ts";
+import { copiedBots } from "../cloud-send-lineage.ts";
+import { madeOf } from "../cloud-copy-made.ts";
 import { createMoveLeases, moveLeaseRoute } from "../cloud-send-lease.ts";
 import { createMoveScopes, moveScopeRoute } from "../cloud-send-scope.ts";
 import { automatedBot, moveBotParts, moveItems, moveKindsRoute, type MoveKindsDeps } from "../cloud-send-kinds.ts";
@@ -22,12 +24,14 @@ import { cloudSendChatsRoute, type CloudSendChatsDeps } from "../cloud-send-chat
 import { moveFacts, type MoveChangesDeps } from "../move-changes.ts";
 import { loginFingerprints, VERIFY_NONCE } from "../cloud-send-verify.ts";
 import type { AppConfig } from "../config.ts";
+import { spokenTo } from "../default-bot.ts";
 import { TEAM_READER, type VaultStore } from "../vault-store.ts";
 import type { MoveAutomations } from "../move-freeze.ts";
 import { threadHeads } from "../message-db.ts";
 import type { LineLanguage } from "../server-lines.ts";
 import type { RequestAuth } from "../request-auth.ts";
 import type { ServerErrorBody } from "../../shared/server-text.ts";
+import type { WebhookReach } from "../../shared/webhooks.ts";
 import type { BotRecord } from "../store.ts";
 import { PASS, type RouteHandler } from "./table.ts";
 
@@ -46,8 +50,12 @@ export interface CloudSendRouteDeps extends Pick<CloudSendSources, "appVersion" 
   connectionFingerprints?(nonce: string): Record<string, string>;
   /** The move ended: the person hears which connections stayed on the computer it came from. */
   connectionsMoved?(language?: string): void;
+  /** A bot is live here now, brought by a move. */
+  landed?(botId: string): void;
   /** What only a move carries: automations, skill extras and bot fields, memory, and bot files. */
   move?: MoveKindsDeps & Omit<MoveMemoryDeps, "bot" | "owner">;
+  /** Who can send to this server's webhook addresses. */
+  webhookReach?(): WebhookReach | undefined;
   /** This server's automations, which a Cloud home stops for a computer whose bots go home to it. */
   automations?: MoveAutomations;
   /** A team's server: nothing of one person's computer moves in, and every send or move route answers this but to a
@@ -67,8 +75,10 @@ export function createCloudSendRoutes(deps: CloudSendRouteDeps): RouteHandler {
       const tail = deps.messagesTail(threadId, 2);
       return !tail.hasMore && tail.messages.length === 1 && tail.messages[0]!.role === "bot" && Boolean(tail.messages[0]!.text?.includes(name));
     },
+    spokenTo: (bot) => !deps.chats || spokenTo(deps.chats.store, bot),
     inRoom: (botId) => (deps.chats?.store.groups ?? []).some((group) => !group.dm && group.memberIds.includes(botId)),
     automated: (botId) => Boolean(deps.move && automatedBot(deps.move, botId)),
+    brought: () => new Set(deps.move ? Object.keys(copiedBots(deps.move.dataDir)) : []),
     skills: deps.skills,
     picture: (avatarUrl) => botAvatarUrlSchema.safeParse(avatarUrl).success ? readAttachment(avatarUrl.slice("/api/attachments/".length))?.bytes ?? null : null,
     logins: () => deps.logins.changes(),
@@ -81,6 +91,7 @@ export function createCloudSendRoutes(deps: CloudSendRouteDeps): RouteHandler {
     ...(deps.move ? { move: { items: (bots: ReadonlySet<string>, only?: BotRecord) => moveItems(deps.move!, bots, only), botParts: (bot: BotRecord) => moveBotParts(bot, partHash) } } : {}),
   };
   const move = deps.move;
+  const takesWatches = () => (move?.appWatch?.() ? { appWatch: 1 } : {});
   const leases = createMoveLeases();
   const scopes = createMoveScopes();
   return async (ctx) => {
@@ -104,14 +115,14 @@ export function createCloudSendRoutes(deps: CloudSendRouteDeps): RouteHandler {
     if (move && await moveMemoryRoute({ ...move, bot: (id) => move.store.bot(id) ?? undefined }, ctx)) return;
     if (move && await moveFilesRoute({ dataDir: move.dataDir, bots: () => (bot ? move.store.bots.filter((entry) => entry.id === bot) : scope ? move.store.bots.filter((entry) => scope.has(entry.id)) : move.store.bots), owner: move.owner }, ctx)) return;
     if (move && home && await moveLeaseRoute({ leases, owner: move.owner }, ctx)) return;
-    if (move && home && await arrivedRoute({ dataDir: move.dataDir, store: move.store, webhooks: move.webhooks, owner: move.owner, lineLanguage: deps.lineLanguage ?? (() => deps.config().language), ...(deps.connectionsMoved ? { stayed: deps.connectionsMoved } : {}) }, ctx)) return;
+    if (move && home && await arrivedRoute({ dataDir: move.dataDir, store: move.store, webhooks: move.webhooks, owner: move.owner, lineLanguage: deps.lineLanguage ?? (() => deps.config().language), ...(deps.connectionsMoved ? { stayed: deps.connectionsMoved } : {}), ...(deps.landed ? { landed: deps.landed } : {}) }, ctx)) return;
     if (move && deps.cloudHome && deps.automations && await automationsOffRoute({ automations: deps.automations, owner: move.owner }, ctx)) return;
-    if (move && !deps.cloudHome && await homeRoute({ dataDir: move.dataDir, store: move.store, webhooks: move.webhooks }, ctx)) return;
+    if (move && !deps.cloudHome && await homeRoute({ dataDir: move.dataDir, store: move.store, webhooks: move.webhooks, webhookReach: deps.webhookReach }, ctx)) return;
     if (path === "/api/cloud-send/manifest") {
       if (method !== "GET") return json(res, 405, { error: "method not allowed" });
       if (!deps.chats) return json(res, 404, { error: "not found" });
       res.setHeader("cache-control", "no-store");
-      return json(res, 200, { vault: 1, ...await cloudSendManifest({ summary: () => cloudSendSummary(sources, { move: true, leaving: !home, ...(bot ? { bot } : {}), ...(scope ? { bots: scope } : {}) }), store: deps.chats.store, dataDir: deps.chats.dataDir,
+      return json(res, 200, { vault: 1, mcpAccess: 1, ...takesWatches(), ...await cloudSendManifest({ summary: () => cloudSendSummary(sources, { move: true, leaving: !home, ...(bot ? { bot } : {}), ...(scope ? { bots: scope } : {}) }), store: deps.chats.store, dataDir: deps.chats.dataDir,
         connections: deps.connections ?? (async () => []), heads: threadHeads, ...(move ? { kinds: move, teamMemory: move.teamMemory } : {}), ...(bot ? { bot } : {}),
         attachments: url.searchParams.get("attachments") !== "0", files: url.searchParams.get("files") !== "0", ...(scope ? { scope } : {}) }) });
     }
@@ -135,10 +146,16 @@ export function createCloudSendRoutes(deps: CloudSendRouteDeps): RouteHandler {
     if (path !== "/api/cloud-send") return PASS;
     if (method !== "GET") return json(res, 405, { error: "method not allowed" });
     res.setHeader("cache-control", "no-store");
-    const summary = cloudSendSummary(sources, { move: url.searchParams.get("move") === "1", leaving: !home, ...(bot ? { bot } : {}), ...(scope ? { bots: scope } : {}) });
     const item = url.searchParams.get("item");
-    const items = item === null ? summary.items : summary.items.filter((entry) => entry.key === item || (entry.kind === "skill" && item === `bot:${entry.bot}`));
-    // `chats: 1`: this server takes chats by row. `vault: 1`: it keeps saved Vault secrets under the id they are sent with.
-    return json(res, 200, { ...summary, items, vault: 1, ...(deps.chats ? { chats: 1 } : {}) });
+    // A bot asked for by its id is answered also when nobody used it yet: a send reads back the bot it just made.
+    const keep = /^bot:([\w-]{1,128})$/u.exec(item ?? "")?.[1];
+    const summary = cloudSendSummary(sources, { move: url.searchParams.get("move") === "1", leaving: !home, ...(bot ? { bot } : {}), ...(scope ? { bots: scope } : {}), ...(keep ? { keep } : {}) });
+    // A bot a copy asked this place to make is answered with what it was made with (cloud-copy-made.ts).
+    const made = keep && move ? madeOf(move.dataDir, keep) : null;
+    const items = (item === null ? summary.items : summary.items.filter((entry) => entry.key === item || (entry.kind === "skill" && item === `bot:${entry.bot}`)))
+      .map((entry) => (made && entry.key === item ? { ...entry, made } : entry));
+    // `chats: 1`: this server takes chats by row. `vault: 1`: it keeps saved Vault secrets under the id they are sent with. `mcpAccess: 1`: it keeps a bot's grants for selected-only MCP servers.
+    // `appWatch: 1`: it takes what bots watch and follow.
+    return json(res, 200, { ...summary, items, vault: 1, mcpAccess: 1, ...takesWatches(), ...(deps.chats ? { chats: 1 } : {}) });
   };
 }

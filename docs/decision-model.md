@@ -131,9 +131,31 @@ message.
   became Auto, or else its first member. That is what a lead-mode room does
   today.
 
+**Who answers in meetings.** In a voice meeting on This computer or My Cloud, Jev picks
+the speaker for a line that names nobody when the meeting's own AI can't. It
+has its own switch, `decider.jobs.meetingRouting`, and only Jev decides here:
+your own Jev key first, else a signed-in, paid Cloud Pro or Max plan, which
+needs no key. With your own key the switch follows **Who answers in rooms**
+until you set it. With a plan it stays off until you turn it on, and it does
+not wait on the master switch. A plan's access on This computer covers
+meetings only. Typed rooms there still need your own key. On My Cloud,
+the same switch asks the included relay with the `meetingRouting` seam, which
+Cloud answers for paid Pro and Max plans only. Any refusal (402 for another
+plan or a trial, 400 from a Cloud service that doesn't know the seam yet) counts
+as no answer, and the meeting's own AI chooses. The Cloud's page isn't told its
+plan, so the setting names the plans.
+
 @mentions, `@everyone`, team goals and the other responder modes never ask
 the decision model. The message is appended and the send returns straight away; the answer
 is awaited only when the room's turn starts, up to its room routing timeout.
+
+**Reasoning effort per message** (off by default). On a follow-up, Auto also
+tells the decision model which level it picked for the previous message, so
+"Go ahead" after a hard task can be told apart from "Go ahead" after an easy
+one. The decision model sees the level only when that message got a finished
+reply from the same model and engine. It is a hint: the decision model can pick
+another level, and an answer below 0.8 still leaves the turn without one.
+Earlier messages are never sent, and a restart forgets the hint.
 
 Settings has no timeout fields; the defaults fit each provider. To override
 one, set `decider.timeouts.roomRoutingMs` or `decider.timeouts.turnEffortMs`
@@ -315,6 +337,7 @@ mentioned**.
   "customBaseUrl": "https://gateway.example.com/v1",
   "customModel": "<decision-model-id>",
   "customApi": "systemone",
+  "reasoning": "default",
   "jobs": { "roomRouting": true, "inboxTriage": true }
 }
 ```
@@ -336,11 +359,23 @@ OpenRouter-compatible server instead of OpenRouter, with the same
 https-or-loopback rule and no Settings UI; only `openrouterKey` is sent there,
 never the key from **Settings → API keys**. A chat model's requests go to
 `{openrouterBaseUrl}/chat/completions` with `temperature: 0`, a strict JSON
-schema, and `provider.require_parameters`; no `reasoning` option is sent. A
+schema, and `provider.require_parameters`. A
 decisions model's go to `/alpha/decisions` beside it (for the default base,
 `https://openrouter.ai/api/alpha/decisions`), with Jev's request body. That
 API is alpha at OpenRouter and may change. The model list comes from
 `GET /api/decider/models`, which needs no key and spends nothing.
+
+`reasoning` is how hard a chat model thinks before it answers, for decisions
+and for extraction on OpenRouter: `"off"`, `"low"`, `"medium"`, `"high"`, or
+`"default"` (the default), which sends nothing and leaves it to the gateway or
+the model. Many gateways think at their highest by default, and these jobs are
+simple, so `off` or `low` often makes them faster and cheaper. On OpenRouter it
+goes as `reasoning.effort` (`"none"` for off); to a custom endpoint's
+`chat/completions` it goes flat as `reasoning_effort`, the way OpenAI takes it.
+A decisions model, and Jev's and Workers AI's protocols, take no such setting.
+Settings shows the Effort row on OpenRouter, where extraction always reads a
+chat model, and for a custom gateway only with `customApi: "chat"`.
+If an endpoint refuses the field, set it back to `"default"`.
 
 `customBaseUrl` follows the same https-or-loopback rule, and a custom key is
 used only with one. `customApi` is `"systemone"` (the default),
@@ -365,3 +400,6 @@ $0.002 per run. The same eval runs against OpenRouter with
 model in `OMB_OPENROUTER_EVAL_MODEL` (else the default); the cost depends on
 the model. It is the check for whether a model's own probabilities hold up at
 the 0.6 threshold.
+
+`server/decider/turn-effort.eval.test.ts` does the same for Auto effort, with
+46 synthetic messages at the 0.8 threshold and the same variables.

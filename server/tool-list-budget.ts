@@ -47,10 +47,12 @@ export function definitionListBytes(tools: readonly ListedTool[]): number {
 
 /** Tools never to be the ones the CLI leaves out, most important first. It drops the largest first, so when a list cannot
  * fit these are made smaller still. `request_credential` is how a bot reads a Vault secret and how any engine asks for a
- * missing key, and the connected-apps entry tools are the only way to search and run an app action. */
+ * missing key, the connected-apps entry tools are the only way to search and run an app action, and core computer tools
+ * keep local GUI automation usable when a tight share would otherwise evict the largest action schemas before diagnostics. */
 export const PROTECTED_TOOLS: readonly string[] = [
   "coordinate_bots", "request_credential", "start_thread", "show_html", "trigger", "memory_update", "skill_manage", "attach_file",
   "COMPOSIO_SEARCH_TOOLS", "COMPOSIO_MULTI_EXECUTE_TOOL", "COMPOSIO_MANAGE_CONNECTIONS",
+  "list_windows", "get_window_state", "click", "type_text", "set_value", "run_steps", "run_script", "bring_to_front", "get_desktop_state", "get_screen_size",
 ];
 
 /** Tool descriptions are cut to this many characters before any is cut further. */
@@ -143,6 +145,12 @@ function collapsedField(property: unknown, root: Json): unknown {
  * checks every nested field. */
 function withTopLevelFields(schema: unknown): unknown {
   if (!isObject(schema) || !isObject(schema.properties)) return schema;
+  // At the deepest cut, omit only empty maps: they name no fields and add no constraints.
+  if (!Object.keys(schema.properties).length) {
+    const compact = { ...schema };
+    delete compact.properties;
+    return compact;
+  }
   return { ...schema, properties: Object.fromEntries(Object.entries(schema.properties).map(([name, property]) => [name, collapsedField(property, schema)])) };
 }
 

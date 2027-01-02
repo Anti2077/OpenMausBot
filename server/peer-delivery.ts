@@ -1,8 +1,7 @@
-// Receipts for bot-to-bot sends: queued (not started), injected (the recipient's turn started with it) or failed. Never report a delivery that did not happen.
+import { clip } from "./peer-roster.ts";
 
-import { clip, peerName } from "./peer-roster.ts";
-
-export type PeerDeliveryOutcome = "queued" | "injected" | "failed";
+/** An indeterminate follow-up may already be in the running turn. It must not be sent again. */
+export type PeerDeliveryOutcome = "queued" | "injected" | "indeterminate" | "failed";
 
 export interface PeerDeliveryReceipt {
   botId: string;
@@ -21,13 +20,16 @@ export interface PeerDeliveryReceipt {
 
 // Detail can carry peer- or provider-authored text: flattened and clipped like a roster entry.
 const DETAIL_MAX = 200;
+const MODEL_MAX = 80;
 
-export function peerDeliveryReceipt(receipt: PeerDeliveryReceipt): PeerDeliveryReceipt {
+export function peerDeliveryReceipt(receipt: PeerDeliveryReceipt & { model?: string }): PeerDeliveryReceipt {
+  const model = receipt.model ? clip(receipt.model, MODEL_MAX) : "";
+  const suffix = model ? ` · ${model}` : "";
   return {
     botId: receipt.botId,
     ...(receipt.botName ? { botName: receipt.botName } : {}),
     outcome: receipt.outcome,
-    detail: clip(receipt.detail, DETAIL_MAX) || "no detail recorded",
+    detail: (clip(receipt.detail, DETAIL_MAX - suffix.length) || "no detail recorded") + suffix,
     ...(receipt.instructionOnly ? { instructionOnly: true as const } : {}),
     ...(receipt.taskId ? { taskId: receipt.taskId } : {}),
     ...(receipt.requestId ? { requestId: receipt.requestId } : {}),
@@ -36,9 +38,6 @@ export function peerDeliveryReceipt(receipt: PeerDeliveryReceipt): PeerDeliveryR
       ...(receipt.queue.waitingFor ? { waitingFor: clip(receipt.queue.waitingFor, DETAIL_MAX) } : {}) } } : {}),
   };
 }
-
-const named = (receipt: PeerDeliveryReceipt): string =>
-  peerName(receipt.botName ?? "") || peerName(receipt.botId) || "teammate";
 
 /** The coordinate call refused only to say there is nothing left for its message to do: it had a refusal, and every
  * refusal's own words came from a receipt that said so. One part's instruction to finish is not the whole call's
@@ -75,11 +74,4 @@ export async function withTargetsHere<Call extends { botIds: string[] }>(call: C
   return { status: ok ? 200 : rest.status, body: { ...restBody, receipts: [...receipts, ...theirs],
     ...(ok ? { message: [mine, rest.body.message].filter(Boolean).join(" "), ...(notSent.length ? { notSent: notSent.join("; ") } : {}) } : { error: errors.join("; ") }),
     ...(instructionOnly ? { instructionOnly: true } : {}) } };
-}
-
-export function renderPeerDeliveryReceipts(receipts: readonly PeerDeliveryReceipt[]): string {
-  if (!receipts.length) return "";
-  const line = (receipt: PeerDeliveryReceipt) => `${named(receipt)}: ${receipt.outcome} — ${receipt.detail}`;
-  if (receipts.length === 1) return `Delivery to ${line(receipts[0]!)}`;
-  return ["Delivery receipts:", ...receipts.map(receipt => `- ${line(receipt)}`)].join("\n");
 }

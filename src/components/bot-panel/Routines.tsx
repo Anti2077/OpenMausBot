@@ -1,10 +1,12 @@
+import {WorkflowCopy} from "@/components/workflows/WorkflowCopy";
+import { ExampleRun } from "@/components/workflows/ExampleRun";
 import { useState, type ReactNode } from "react";
 import { Clock, Plus } from "lucide-react";
 
 import { cn } from "@/lib/cn";
 import { t } from "@/lib/i18n";
 import { useAdvancedMode } from "@/lib/interface-mode";
-import { routineFinished, routineScheduleState } from "@/lib/routine-display";
+import { routineFinished, routineScheduleState, routineSignedOut } from "@/lib/routine-display";
 import type { Routine } from "@/lib/routines";
 import { scheduleLabel } from "@/lib/schedule-label";
 import { isPlaceId } from "@/lib/place-chat";
@@ -20,12 +22,12 @@ const ROUTINES_SHOWN = 3;
 
 type Editing = Routine | "new" | null;
 
-function BotRoutineEditor({ bot, editing, onClose }: { bot: Bot; editing: Editing; onClose: () => void }) {
+export function BotRoutineEditor({ bot, editing, onClose }: { bot: Bot; editing: Editing; onClose: () => void }) {
   if (!editing) return null;
   return <RoutineEditor key={bot.id} routine={editing === "new" ? undefined : editing} bots={[bot]} lockedBotId={bot.id} routinesOnly={isPlaceId(bot.id)} onClose={onClose} />;
 }
 
-function useToggleRoutine() {
+export function useToggleRoutine() {
   const dispatch = useStoreDispatch();
   return (routine: Routine) => dispatch({ type: "updateRoutine", routineId: routine.id, patch: { enabled: !routine.enabled } });
 }
@@ -46,6 +48,7 @@ function RoutineLines({ bot, routines, onEdit }: { bot: Bot; routines: readonly 
             <span className="text-[14px] font-medium text-ink">{routine.name}</span>
             {" · "}{scheduleLabel(routine.schedule)}
           </span>
+          {routineSignedOut(routine) && <span className="block text-[13px] text-danger">{routineSignedOut(routine)}</span>}
           {!!routine.failureStreak && <span className="block text-[13px] text-danger">{t("routines.failureStreak", { count: routine.failureStreak })}</span>}
         </span>
       </button>
@@ -120,6 +123,8 @@ export function RoutinesPage({ bot, derived, adding = false, onAdding }: {
   const failed = state.routinesLoadState === "error" || Boolean(state.config?.routinesUnreadable);
   return (
     <>
+      <ExampleRun team={!!state.config?.team} botId={bot.id}/>
+      <WorkflowCopy routines={routines.map(({id,name})=>({id,name}))}/>
       {routines.length === 0 && !loading && !failed
         ? <RoutinesSurface><NoteRow>{t("botPanel.routines.emptyHint")}</NoteRow></RoutinesSurface>
         : <RoutineList
@@ -131,7 +136,7 @@ export function RoutinesPage({ bot, derived, adding = false, onAdding }: {
             error={state.routinesLoadState === "error"}
             unreadable={state.config?.routinesUnreadable}
             onOpen={setEditing}
-            onLogs={isPlaceId(bot.id) ? undefined : (routine) => dispatch({ type: "showRoutines", section: "logs", botId: bot.id, routineId: routine.id })}
+            onLogs={isPlaceId(bot.id) ? undefined : (routine) => dispatch({ type: "showRoutines", section: "history", botId: bot.id, routineId: routine.id })}
             onToggle={toggle}
           />}
       <p className="mx-1 text-[13px] leading-normal text-ink-secondary">{t("botPanel.routines.ask", { name: bot.name })}</p>

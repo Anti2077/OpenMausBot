@@ -16,6 +16,17 @@ function canRunOn(engine: ThreadEngine | undefined, selection: ModelSelection, c
     context.allows?.(selection) !== false;
 }
 
+/** Whether `selection`'s own engine can run it now, without falling back to another model. */
+export function threadModelUnavailable(
+  selection: ModelSelection,
+  engine: (instanceId: string) => ThreadEngine | undefined,
+  context: ThreadModelContext = {},
+): ThreadModelFallback | null {
+  const mine = engine(selection.instanceId);
+  if (!canRunOn(mine, selection, context)) return "unavailable";
+  return signedOut(mine) ? "signed-out" : null;
+}
+
 export function threadModelFallback(
   own: ModelSelection,
   botModel: ModelSelection,
@@ -24,7 +35,10 @@ export function threadModelFallback(
 ): ThreadModelFallback | null {
   if (sameModelSelection(own, botModel)) return null;
   const mine = engine(own.instanceId);
-  if (!canRunOn(mine, own, context)) return "unavailable";
+  if (!canRunOn(mine, own, context)) {
+    const theirs = engine(botModel.instanceId);
+    return canRunOn(theirs, botModel, context) && readyToRun(theirs, context) ? "unavailable" : null;
+  }
   if (!signedOut(mine)) return null;
   // On the same engine the bot's model is signed out too, so it never stands in.
   const theirs = engine(botModel.instanceId);

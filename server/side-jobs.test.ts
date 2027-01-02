@@ -8,7 +8,7 @@ import { ChatHttpError } from "./drivers/openai-chat-refusals.ts";
 import { createMemoryUpkeep, NO_TEXT_ENGINE, type UpkeepBot } from "./memory-upkeep.ts";
 import { closeMessageDb } from "./message-db.ts";
 import { createJobSlots } from "./job-slots.ts";
-import { createSideJobs, helperSelection, type SideJobBot, type SideJobInstance, type SideJobsDeps } from "./side-jobs.ts";
+import { createSideJobs, helperSelection, reliedOnEngines, type SideJobBot, type SideJobInstance, type SideJobsDeps } from "./side-jobs.ts";
 import { ensureWorkspace, workspaceDir, WORKSPACES_DIR } from "./workspace.ts";
 
 type Booked = { row: Parameters<SideJobsDeps["book"]>[0]; tokensReported: boolean; notificationThreadId: string };
@@ -25,7 +25,7 @@ function textEngine(instanceId: string, driverKind: string, reply: (prompt: stri
     instanceId,
     driverKind,
     enabled: true,
-    models,
+    models: { ...models },
     adapter: { capabilities: { agentsMcp: true } },
     generateText: async (prompt, options) => {
       calls.push({ prompt, options });
@@ -102,6 +102,158 @@ function setup(options: { helper?: { instanceId: string; model?: string } | null
   return { jobs, state, claude, openrouter, acp, codex };
 }
 
+describe("who a job is booked to", () => {
+  it("names the person it is done for, on the bot's own engine and on a helper's, and nobody when none is given", async () => {
+    const { state, jobs } = setup();
+    state.helper = { instanceId: "openrouter" };
+    const askedBy = "ada@acme.test";
+    await jobs.text("memory", "claude", { askedBy })!.generateText("Note this");
+    await jobs.text("memory", "claude")!.generateText("Note this");
+    await jobs.text("memory", "pi", { askedBy })!.generateText("Note this");
+    expect(state.booked.map(({ row }) => row.trigger)).toEqual([
+      { kind: "bot", botId: "claude", email: askedBy }, { kind: "bot", botId: "claude" }, { kind: "helper", botId: "pi", job: "memory", email: askedBy },
+    ]);
+  });
+});
+
+describe("the meeting's selected model", () => {
+  it("keeps a warm director on the chosen model and effort, and honors changes and spend limits", async () => {
+    const { state, jobs, claude } = setup();
+    const selection = { instanceId: "claude", model: "claude-opus-5-5", effort: "max" as const };
+    state.bots.get("claude")!.modelSelection = selection;
+    const ask = vi.fn(async () => "hello");
+    const open = vi.fn(() => ({ ask, closed: false, close: vi.fn() }));
+    claude.instance.openTextSession = open;
+    const session = jobs.session("meeting-director", "claude", "direct")!;
+    expect(open).toHaveBeenCalledWith(expect.objectContaining({ model: selection.model, effort: "max" }));
+    state.cappedBots.add("claude");
+    await expect(session.ask("more")).rejects.toThrow(/usage cap/);
+    expect(ask).not.toHaveBeenCalled();
+    state.bots.get("claude")!.modelSelection = { ...selection, model: "claude-sonnet-5-5" };
+    expect(session.closed).toBe(true);
+  });
+
+  it.each(["meeting-director", "meeting-route"] as const)("pins %s without silently switching to a helper or a cheaper model", async job => {
+    const { state, jobs, openrouter, codex } = setup();
+    const selection = { instanceId: "openrouter", model: "my-provider/mine", variant: "thinking" };
+    state.bots.get("openrouter")!.modelSelection = selection;
+    await jobs.text(job, "openrouter")!.generateText("Which person?");
+    expect(openrouter.calls[0]?.options).toMatchObject({ model: selection.model, variant: selection.variant });
+    expect(openrouter.calls[0]?.options?.fallback).toBeUndefined();
+    const native = { instanceId: "codex", model: "gpt-fake-default", effort: "xhigh" as const };
+    state.bots.get("codex")!.modelSelection = native;
+    await jobs.text(job, "codex")!.generateText("What changed?");
+    expect(codex.calls[0]?.options).toMatchObject({ model: native.model, effort: native.effort, requireModel: true });
+    expect(jobs.text(job, "pi")).toBeNull();
+    state.cappedBots.add("codex");
+    await expect(jobs.text(job, "codex")!.generateText("more")).rejects.toThrow(/usage cap/);
+    expect(codex.calls).toHaveLength(1);
+  });
+
+  it("respects the provider default and a blocked selection for both kinds of director", async () => {
+    const { state, jobs, claude } = setup({ modelAllowed: ({ model }) => model !== "blocked" });
+    const open = vi.fn<NonNullable<SideJobInstance["openTextSession"]>>(() => ({ ask: async () => "answer", closed: false, close: vi.fn() }));
+    claude.instance.openTextSession = open;
+    claude.instance.models.default = "chosen-default";
+    expect(jobs.session("meeting-director", "claude", "direct")).toBeTruthy();
+    expect(open).toHaveBeenCalledWith(expect.objectContaining({ model: "chosen-default" }));
+    expect(open.mock.calls[0]?.[0]).not.toHaveProperty("effort");
+    state.bots.get("claude")!.modelSelection.model = "blocked";
+    expect(jobs.session("meeting-director", "claude", "direct")).toBeNull();
+    expect(jobs.text("meeting-director", "claude")).toBeNull();
+    expect(jobs.text("meeting-route", "claude")).toBeNull();
+    expect(open).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("a suggestion", () => {
+  it("runs on the bot's own named model, never a small or helper one", async () => {
+    const { state, jobs, claude, openrouter } = setup({ helper: { instanceId: "openrouter" } });
+    state.bots.get("claude")!.modelSelection = { instanceId: "claude", model: "claude-opus-5-6" };
+    await jobs.text("suggestion", "claude", {})!.generateText("Anything to suggest?");
+    expect(claude.calls[0]?.options).toMatchObject({ model: "claude-opus-5-6", requireModel: true });
+    expect(claude.calls[0]?.options?.fallback).toBeUndefined();
+    expect(openrouter.calls).toEqual([]);
+    expect(state.booked.map(({ row }) => row.trigger)).toEqual([{ kind: "bot", botId: "claude" }]);
+  });
+
+  it("runs on the engine's default when the bot names no model, through its background call", async () => {
+    const { state, jobs, codex } = setup();
+    state.instances.set("codex", { ...codex.instance, models: { default: "gpt-fake-default", options: [] } });
+    await jobs.text("suggestion", "codex", {})!.generateText("Anything to suggest?");
+    expect(codex.calls[0]?.options).toMatchObject({ model: "gpt-fake-default", requireModel: true });
+  });
+
+  it("is not written for a bot whose engine writes no background text, even with a helper set", () => {
+    const { state, jobs } = setup();
+    state.bots.get("pi")!.modelSelection = { instanceId: "pi", model: "pi-model" };
+    expect(jobs.text("suggestion", "pi", {})).toBeNull();
+  });
+
+  it("makes no call for a bot at its usage cap", async () => {
+    const { state, jobs, claude } = setup();
+    state.bots.get("claude")!.modelSelection = { instanceId: "claude", model: "claude-opus-5-6" };
+    state.cappedBots.add("claude");
+    await expect(jobs.text("suggestion", "claude", {})!.generateText("p")).rejects.toThrow(/usage cap/);
+    expect(claude.calls).toEqual([]);
+  });
+
+  it("waits its turn behind other background calls, with no jumping ahead", async () => {
+    const { state, jobs, claude } = setup({ slots: createJobSlots(1) });
+    state.bots.get("claude")!.modelSelection = { instanceId: "claude", model: "claude-opus-5-6" };
+    const waiting = vi.fn();
+    await Promise.all([
+      jobs.text("memory", "claude")!.generateText("first"),
+      jobs.text("memory", "claude")!.generateText("second"),
+      jobs.text("suggestion", "claude", {})!.generateText("third", { waiting }),
+    ]);
+    expect(waiting).toHaveBeenCalled();
+    expect(claude.calls.map((call) => call.prompt)).toEqual(["first", "second", "third"]);
+  });
+});
+
+describe("what a bot watches", () => {
+  it("app-watch runs on the bot's own account, and never on the helper model", async () => {
+    const { state, jobs, claude, openrouter } = setup({ helper: { instanceId: "openrouter" } });
+    state.bots.get("claude")!.modelSelection = { instanceId: "claude", model: "claude-opus-5-6" };
+    await jobs.text("app-watch", "claude")!.generateText("Does this matter?");
+    expect(claude.calls[0]?.options).toMatchObject({ model: "claude-opus-5-6", requireModel: true });
+    expect(claude.calls[0]?.options?.fallback).toBeUndefined();
+    expect(state.booked.map(({ row }) => row.trigger)).toEqual([{ kind: "bot", botId: "claude" }]);
+    state.bots.get("pi")!.modelSelection = { instanceId: "pi", model: "pi-model" };
+    expect(jobs.text("app-watch", "pi")).toBeNull();
+    expect(openrouter.calls).toEqual([]);
+  });
+
+  it("app-watch runs on the chosen model through the background call of an engine that has only that", async () => {
+    const { state, jobs, codex, claude } = setup();
+    state.bots.get("codex")!.modelSelection = { instanceId: "codex", model: "gpt-fake-large", effort: "high" };
+    await jobs.text("app-watch", "codex")!.generateText("Does this matter?");
+    expect(codex.calls[0]?.options).toMatchObject({ model: "gpt-fake-large", effort: "high", requireModel: true });
+    expect(codex.calls[0]?.options?.fallback).toBeUndefined();
+    expect(claude.calls).toEqual([]);
+  });
+
+  it("app-watch goes ahead of memory upkeep that is still waiting", async () => {
+    const { state, jobs, claude } = setup({ slots: createJobSlots(1) });
+    state.bots.get("claude")!.modelSelection = { instanceId: "claude", model: "claude-opus-5-6" };
+    await Promise.all([
+      jobs.text("memory", "claude")!.generateText("first"),
+      jobs.text("memory", "claude")!.generateText("second"),
+      jobs.text("app-watch", "claude")!.generateText("third"),
+    ]);
+    expect(claude.calls.map((call) => call.prompt)).toEqual(["first", "third", "second"]);
+  });
+
+  it("app-watch makes no call for a bot at its usage cap", async () => {
+    const { state, jobs, claude } = setup();
+    state.bots.get("claude")!.modelSelection = { instanceId: "claude", model: "claude-opus-5-6" };
+    state.cappedBots.add("claude");
+    await expect(jobs.text("app-watch", "claude")!.generateText("p")).rejects.toThrow(/usage cap/);
+    expect(claude.calls).toEqual([]);
+  });
+});
+
 describe("background model settings", () => {
   const file = join(DATA_DIR, "config.json");
   beforeEach(() => {
@@ -111,6 +263,12 @@ describe("background model settings", () => {
   afterEach(() => {
     vi.unstubAllEnvs();
     rmSync(file, { force: true });
+  });
+
+  it("names the engines the server relies on itself, each once: the helper and the saved model for new bots", () => {
+    expect(reliedOnEngines({}, {})).toEqual([]);
+    expect(reliedOnEngines({ helper: { instanceId: "grok" }, defaultModelSelection: { instanceId: "claude" }, newBotDefaults: { profile: { modelSelection: { instanceId: "claude" } } } }, {})).toEqual(["grok", "claude"]);
+    expect(reliedOnEngines({ helper: { instanceId: "grok" } }, { OMB_HELPER_INSTANCE: "" }), "switched off").toEqual([]);
   });
 
   it("is unset by default, and needs an instance before a model means anything", () => {
@@ -170,10 +328,10 @@ describe("background model settings", () => {
 
 describe("the setup card's answers", () => {
   const catalog: SideJobInstance["models"] = { default: "x-large", options: [{ id: "x-large", label: "X large" }, { id: "x-mini", label: "X mini" }] };
-  function card(options: { quickModelsUsable?: boolean; modelAllowed?: SideJobsDeps["modelAllowed"]; reply?: () => string } = {}) {
+  function card(options: { quickModelsUsable?: boolean; modelAllowed?: SideJobsDeps["modelAllowed"]; reply?: () => string; models?: SideJobInstance["models"] } = {}) {
     const remembered: string[] = [];
     const booked: Booked[] = [];
-    const api = textEngine("api", "openai-compat", options.reply, catalog);
+    const api = textEngine("api", "openai-compat", options.reply, options.models ?? catalog);
     const claude = textEngine("claude", "claudeAgent", undefined, catalog);
     const own: SideJobInstance = options.quickModelsUsable === undefined ? api.instance : { ...api.instance, quickModelsUsable: () => options.quickModelsUsable! };
     const instances = new Map<string, SideJobInstance>([["api", own], ["claude", claude.instance], ["pi", turnsOnly("pi", "piAgent")]]);
@@ -196,6 +354,13 @@ describe("the setup card's answers", () => {
     expect(api.calls[0]!.options?.model).toBe("x-mini");
     await jobs.text("setup-suggestions", "claude")!.generateText("p");
     expect(claude.calls[0]!.options?.model).toBeUndefined();
+  });
+
+  it("run at the level the fast model names for quick work", async () => {
+    const { jobs, api } = card({ models: { default: "x-large", options: [{ id: "x-large", label: "X large" }, { id: "x-moon", label: "X moon", quick: { variant: "none" } }] } });
+    await jobs.text("setup-suggestions", "api")!.generateText("p");
+    await jobs.text("quick-actions", "api")!.generateText("p");
+    expect(api.calls.map((call) => [call.options?.model, call.options?.variant])).toEqual([["x-moon", "none"], ["x-moon", "none"]]);
   });
 
   it("name no model where the sign-in refuses small ones or the workspace has not assigned it", async () => {
@@ -738,4 +903,59 @@ describe("background engine calls across bots", () => {
     expect(await Promise.all([...memory, summary])).toEqual(["ok", "ok", "ok"]);
     expect(most).toBe(2);
   });
+});
+
+it("allows a pinned comparison only through an explicit comparison capability", async () => {
+  const { jobs, state, codex, claude } = setup();
+  const scout = state.bots.get("codex")!;
+  scout.modelSelection = { instanceId: "codex", model: "chosen" };
+  expect(jobs.text("workflow-compare", "codex")).toBeNull();
+  codex.instance.generateComparisonText = codex.instance.generateMemoryText!;
+  const runner = jobs.text("workflow-compare", "codex")!;
+  await runner.generateText("classify");
+  expect(codex.calls[0]?.options).toMatchObject({ model: "chosen", requireModel: true, finalTextOnly: true });
+  expect(codex.calls[0]?.options?.fallback).toBeUndefined();
+  scout.modelSelection = { instanceId: "codex", model: "changed" };
+  await expect(runner.generateText("again")).rejects.toMatchObject({ status: 409 });
+  expect(codex.calls).toHaveLength(1);
+  expect(claude.calls).toHaveLength(0);
+});
+
+it("compares on one exact allowed text model without helper or background fallback",async()=>{
+  const {jobs,state,codex,openrouter,claude}=setup();
+  expect(jobs.text("workflow-compare","codex")).toBeNull();
+  expect(codex.calls).toHaveLength(0);
+  const selection={instanceId:"openrouter",model:"provider/allowed"};
+  state.bots.get("openrouter")!.modelSelection=selection;
+  const runner=jobs.text("workflow-compare","openrouter")!;
+  await runner.generateText("Sample");
+  expect(openrouter.calls[0]?.options).toMatchObject({model:selection.model,requireModel:true,finalTextOnly:true});
+  expect(openrouter.calls[0]?.options?.fallback).toBeUndefined();
+  expect(runner.comparison?.cost()).toBe(0.002);
+  expect(state.booked).toHaveLength(1);
+  state.cappedBots.add("openrouter");
+  await expect(runner.generateText("Again")).rejects.toThrow(/usage cap/);
+  expect(openrouter.calls).toHaveLength(1);
+  expect(claude.calls).toHaveLength(0);
+});
+
+it("never sends the queued comparison after its viewer loses access",async()=>{
+  const {workflowCompareModel}=await import("./side-jobs.ts");
+  const {jobs,openrouter,state}=setup();
+  state.bots.get("openrouter")!.modelSelection={instanceId:"openrouter",model:"provider/allowed"};
+  const compare=workflowCompareModel(jobs,"openrouter")!;
+  await expect(compare.generate("Private example",new AbortController().signal,()=>{throw Error("revoked")})).rejects.toThrow("revoked");
+  expect(openrouter.calls).toHaveLength(0);
+  expect(state.booked).toHaveLength(0);
+});
+
+it("classifies feedback on the pinned engine without falling back to a helper", async () => {
+  const { jobs, state, codex, claude } = setup();
+  state.bots.get("codex")!.modelSelection = { instanceId: "codex", model: "chosen" };
+  expect(jobs.text("chat-feedback", "codex")).toBeNull();
+  codex.instance.generateComparisonText = codex.instance.generateMemoryText!;
+  const runner = jobs.text("chat-feedback", "codex")!;
+  await runner.generateText("classify");
+  expect(codex.calls[0]?.options).toMatchObject({ model: "chosen", requireModel: true, finalTextOnly: true });
+  expect(claude.calls).toHaveLength(0);
 });

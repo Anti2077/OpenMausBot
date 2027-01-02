@@ -10,7 +10,7 @@ OpenMausBot uses one Composio key and one reusable Composio Session: a project k
 4. Open **Connected apps** and choose Gmail, GitHub, Slack, or another service. Enter a unique label such as `work` or `personal`, then finish the authorization in your normal browser.
 5. To connect another account for the same app, choose **Add account**, give it a unique label, and finish the second authorization in your browser.
 
-The Connected tab lists every account separately. **Disconnect** revokes only the account named on that row. OpenMausBot asks for a label for every new account and configures Composio to require explicit selection when more than one account could run a tool; a new OAuth flow never silently becomes the default for an existing connection.
+The Connected tab lists every account separately, by the label you gave it. An account without a label goes by its name in the app, such as its email address or login, where you signed in at the app and Composio knows one, and by its Composio ID otherwise. With more than one account of an app, its ID is beside that name, because bots go by labels and IDs. **Disconnect** removes only the account named on that row and withdraws its permission at the provider (see [Removing an account](#removing-an-account) for Google). OpenMausBot asks for a label for every new account and configures Composio to require explicit selection when more than one account could run a tool; a new OAuth flow never silently becomes the default for an existing connection.
 
 The desktop app validates the key before saving it. The key is encrypted using Electron's operating-system-backed `safeStorage`; the local JSON configuration stores only the non-secret Composio user and Session identifiers.
 
@@ -44,18 +44,23 @@ the desktop, a headless server and a Cloud alike:
    run is saved, and a redelivered event is recognised by its id, so each event runs once.
 4. The server compares its automations with the service at start and every 15 minutes (hourly while all are
    paused) and fixes any difference by itself: a lost copy is made again, an unwanted one is removed, on/off is
-   matched. An expired connection shows as **Needs you** with **Reconnect**.
+   matched. An expired connection shows as **Needs you** with **Reconnect**. Composio ties a trigger to one connected
+   account and signing in again makes another, so after **Reconnect** the automation gets a new trigger on the new
+   account and goes on with that (see [When a provider signs an app out](#when-a-provider-signs-an-app-out)).
 
 | | Desktop | Paid Cloud |
 | --- | --- | --- |
 | Events kept per day (UTC) | 500 | 2,000 |
 
 A Cloud counts as paid once its server presents the Admin's signed grant (`OMB_CLOUD_CONNECTED_APPS_GRANT`).
-Events over the limit are not run; the automation shows how many were skipped today and why.
+Events over the limit are not run; the automation shows how many were skipped today and why. A bot that watches a
+whole inbox ([Watching an app](memory.md#watching-an-app)) uses the same daily limit as the automations; what an event
+over it would have told, its hourly check finds. Of the mail in a conversation nobody follows, a bot that only follows its
+own emails uses nothing.
 
-Gmail and other polled apps are checked every 15 minutes, the minimum for Composio-managed sign-ins. A server
-that uses its own Composio project key cannot watch apps yet: `trigger_info` (`action: "events"`) and the editor say so, and a
-schedule that checks the app, or a webhook, does the job instead.
+An event from Gmail or another polled app can take up to 15 minutes, the shortest check interval on
+Composio-managed sign-ins. A server that uses its own Composio project key cannot watch apps yet: `trigger_info`
+(`action: "events"`) and the editor say so, and a schedule that checks the app, or a webhook, does the job instead.
 
 ## Keeping traffic off the managed service
 
@@ -77,7 +82,7 @@ A default project API key works without additional configuration. For a least-pr
 - **Toolkits:** read
 - **Connected accounts:** read and write
 
-Connected-account write access is required so **Disconnect** can revoke the upstream provider grant before removing the connection.
+Connected-account write access is required so **Disconnect** can remove the connection and withdraw the provider's permission.
 
 ## Running from source
 
@@ -235,7 +240,7 @@ whose status Composio did not report). While no account works, an alias-less
 retry gets a unique `omb-retry-…` alias and leaves the other accounts alone.
 Asking again for a label held only by an account that is not active (for
 example an `INITIATED` sign-in that was abandoned, or a `FAILED` or `EXPIRED`
-one) revokes and deletes that account, then links a new one under the same
+one) deletes that account, then links a new one under the same
 label; a label an active account holds is still refused with 409. The
 five-usable-account limit remains; the account being replaced does not count
 toward it. Managed installations need the updated broker as well as the
@@ -250,6 +255,53 @@ connected account), OpenMausBot adds a note telling the bot to call
 `COMPOSIO_MANAGE_CONNECTIONS`, which shows the person a reconnect card. That
 tool stays available to a bot with no app grants, and a failed `tools/list` is
 retried once and then answered with the last list the connection service gave.
+
+## When a provider signs an app out
+
+A provider can end a sign-in at any time: the person changed a password or withdrew the permission, or the provider's
+own limit was reached. Composio then lists the account as `EXPIRED` (or `REVOKED`, `INACTIVE`, `FAILED`), and only the
+person can sign in again. OpenMausBot keeps a record of the accounts it has seen working (`connected-accounts.json` in
+the data folder: ids, labels, states and times, never a credential), so it knows one that stopped working from one that
+never worked.
+
+- **Who is told.** One message, in the person's own chat with the bot that needs the account: one whose automation uses
+  it, else the bot that last used it in the past 35 days. It has a **Reconnect** card. When the account has no label and
+  another one of the app works, or when more than three are signed out at once, it is one line that points to **Apps**
+  instead. A brief that is there for something else says it too, in one row. An app that nothing uses is not mentioned.
+  Each time an account is signed out it is said once, by day, and only after a read of the accounts less than 15 minutes
+  old says so. Nothing waits for the answer: the bot goes on with everything else.
+- **Automations.** One that can't do its work without the account shows **Needs you** with **Reconnect**. That ends by
+  itself when the app works again. When the account an app-event automation used is gone and another account of the app
+  works, the automation asks for another account instead, and its editor lists the ones to choose from.
+- **Reconnect.** Composio makes another account for every new sign-in. When the person signs in to the same app again
+  under the same label, everything set up on the old account goes on with the new one: app-event automations (with a new
+  trigger), the account chosen for a routine, a bot's limit to certain accounts, and what a routine's checks had already
+  read. Disconnecting a working account and connecting it again within an hour counts as the same, and so does a
+  reconnect on another computer that shares these apps (a desktop and My Cloud). A signed-out account that is removed has
+  an hour too, unless the person began to sign in again; after that what followed it is forgotten. An account with
+  another label is another account, and nothing moves to it.
+- **How it is noticed.** From any read of the accounts, from an app that refuses a call for want of a sign-in, and from
+  an app-event trigger that stopped. With an automation switched on and nothing else reading the accounts, they are read
+  about every six hours.
+
+A list of accounts that could not be read whole never counts as a sign-out. On a Team Cloud and a hosted workspace
+nobody is messaged: an app there can belong to someone else. With a key that may not list connected accounts
+(see [Scoped key permissions](#scoped-key-permissions)) sign-outs are not noticed: only the bot whose call is refused
+says so.
+
+## Removing an account
+
+**Disconnect**, **Reconnect** and the removal of a signed-out account delete it at Composio (an account of a Composio user
+that OpenMausBot did not make is only hidden here, see
+[Apps already connected in your Composio project](#apps-already-connected-in-your-composio-project)). Only an account that works
+also has its permission withdrawn at the provider (`revoke_on_delete=true`), since a signed-out one has none left.
+
+Google withdraws everything a person allowed one Google project, in all of its apps
+([docs](https://developers.google.com/identity/protocols/oauth2/web-server#tokenrevoke)). Composio does not say whether
+its Google apps share a project, so while another Google app of the same person works (Gmail, Calendar, Drive, Docs,
+Sheets, YouTube…), a Google account is deleted and its permission is left in place. The last one is withdrawn. To
+withdraw the permission sooner, remove the app at
+[myaccount.google.com/connections](https://myaccount.google.com/connections).
 
 ## Renderer-neutral connection inventory
 
@@ -268,14 +320,14 @@ GET /api/connectors/connected
       "pending": false,
       "status": "ACTIVE",
       "accounts": [
-        { "id": "ca_123", "alias": "work", "status": "ACTIVE" }
+        { "id": "ca_123", "alias": "work", "name": "ada@example.com", "status": "ACTIVE" }
       ]
     }
   }
 }
 ```
 
-This operation cursor-paginates both the Session toolkit state and the user's connected accounts directly. It merges no-auth toolkits and the Session-selected account with the full multi-account inventory, without deriving service slugs from marketplace cards, so account visibility is independent of catalog ordering and pagination. If a scoped project key can read the Session but cannot list raw connected accounts, the response safely falls back to the Session-selected and no-auth toolkit inventory rather than making those services appear disconnected. The managed broker provides the same behavior and response at `GET /v1/connectors/connected`; the local server adds the normal `configured: false` empty response when no connection service is configured. Responses expose only connected-account IDs, user-supplied aliases, and lifecycle status—never project keys, broker tokens, provider tokens, or write-only authorization fields.
+This operation cursor-paginates both the Session toolkit state and the user's connected accounts directly. It merges no-auth toolkits and the Session-selected account with the full multi-account inventory, without deriving service slugs from marketplace cards, so account visibility is independent of catalog ordering and pagination. If a scoped project key can read the Session but cannot list raw connected accounts, the response safely falls back to the Session-selected and no-auth toolkit inventory rather than making those services appear disconnected. The managed broker provides the same behavior and response at `GET /v1/connectors/connected`; the local server adds the normal `configured: false` empty response when no connection service is configured. Responses expose only connected-account IDs, user-supplied aliases, each account's name in its app where Composio knows one (`name`, for display: calls take an ID or an alias), and lifecycle status—never project keys, broker tokens, provider tokens, or write-only authorization fields.
 
 The existing scoped `GET /api/connectors?services=gmail,slack` operation remains available for lightweight post-OAuth polling and backward compatibility.
 
@@ -285,19 +337,27 @@ Composio can run code a bot writes on Composio's own servers (`COMPOSIO_REMOTE_W
 
 - **Not on the managed service.** The managed connected-apps service makes every Session without the sandbox and refuses its tools by name, called directly or inside another tool. Nothing in the app turns it on there.
 - **With your own Composio key, at Full access.** A bot set to **Full access** can call the code tools. A bot whose settings limit its connected apps (an app set to read only, or left off) never can, even at Full access.
-- **Each run asks.** Every run shows an approval card with all of the code, at Full access and under **Send without asking** too. Nothing runs until you choose Allow, and allowing one run allows only that run. Code too long to show in full (over 20,000 characters) is refused. A routine or script with nobody to answer does not run it.
+- **Full access means Full access.** At Full access a run goes without a card, like any other call at Full access, in a chat, in a routine's run and in a routine's script. Only **Ask every time** under **Sending on your behalf** makes each run wait on a card, which shows all of the code; nothing runs until you choose Allow, and allowing one run allows only that run. Where that card has nobody to answer it (a routine's unattended run, a routine's script), the run is refused at once. A guest's, confined or linked-place turn still asks every time. Code over 20,000 characters is refused at every level.
 - **Only a direct call.** Code tools named inside `COMPOSIO_MULTI_EXECUTE_TOOL` are refused, because nothing could show you what would run. A batch of several requests in one message is refused whatever it holds.
 
 ## File links in a tool's answer
 
 A tool that fetches a file (a download, an export, a mail attachment) is answered by Composio with a link to a copy on its storage, and that link opens for anyone who has it. So:
 
-- A tool whose name says it fetches a file (`…_DOWNLOAD_…`, `…_EXPORT_…`, `…_GET_ATTACHMENT`) shows the approval card every time, at every access level. The card asks **Get a file?** and says the bot will get such a link.
-- With nobody there to answer the card, the call is refused at once: in a routine's run and in a routine's script. The bot is told to say which file is needed, so you can ask for it in a chat.
-- In the answer to any call you did not approve on a card, a link to a copy on Composio's storage is replaced with a note. A tool that returns one without a name that says so therefore gives the bot no link.
+- With your own Composio key at **Full access**, a file fetch goes without a card, like any other read, in a chat, in a routine's run and in a routine's script, and the link stays in the answer: choosing Full access is the approval.
+- On My Cloud, on the managed connected-apps service at **Full access**, in the bot's own conversation with you, OpenMausBot fetches the file itself and saves it in that conversation's folder, under `inbox/apps/<app>/`. The bot gets the file's path, never the link. There is no card, in a chat and in a routine's run. Only the link in the provider's own file entry is fetched; a link in a file's name, a mail or any other text never is. It must be a signed link on the provider's storage (its own hosts, or the object storage it stages copies on), over HTTPS, from a public address, with no redirect followed. A file may be up to 100 MB, and one call saves up to 10 files. A conversation's app files may hold up to 2 GB or 500 files, all conversations' app files together up to a fifth of the disk, and a save never leaves the disk with less free than My Cloud keeps for itself (2 GB, or 15% of the disk if that is more). The saved file gets a name OpenMausBot makes, with an extension only from a list of document, image, audio, video and data types; anything else is saved as `.bin`. App files go when their conversation or bot is deleted; nothing removes them by age. In a routine's run that nobody is watching, a file an app gave (found by where it is, or by its content if it was moved or renamed) is not uploaded to an app or attached to a mail: that send is refused, and the bot is told to say which file is needed. If a file cannot be saved, the bot is told why, without the link. A request that fetches files and also does something else in the same batch, a desktop or self-hosted server, rooms, a routine's script, a Local VM, a team's workspace, and a conversation whose folder no turn has made yet keep the card below.
+- Below Full access, on the managed connected-apps service where the file is not saved for the bot, and in a guest's, confined or linked-place turn, a tool whose name says it fetches a file (`…_DOWNLOAD_…`, `…_EXPORT_…`, `…_GET_ATTACHMENT`) shows the approval card by default. In a personal chat you can [remember a single tool](#remember-one-tool-for-one-bot). The card asks **Get a file?** and says the bot will get such a link.
+- With nobody there to answer that card, the call is refused at once: in a routine's run and in a routine's script. The bot is told to say which file is needed, so you can ask for it in a chat.
+- There, in the answer to a call with neither one-time nor saved permission, a link to a copy on Composio's storage is replaced with a note. A tool that returns one without a name that says so therefore gives the bot no link.
 - A link an app gives to a file of its own (a notes app's link to an image on that app's storage) is not Composio's copy and is left as it is.
 
 Files a bot attaches to an app tool (see [Files a tool takes](#files-a-tool-takes)) are a different path: the app uploads them itself and the bot never receives a link to them.
+
+### Remember one tool for one bot
+
+In a personal chat, the owner or an admin can choose **Always allow for this bot** on an eligible file card. The bot can use that exact tool again in other personal chats, including for different files. Anyone with a file link can open it. Remove the entry under the bot’s **Access** settings to ask again.
+
+This choice covers one tool at a time. A batch that fetches several files with that same tool counts as that tool, so the card offers the choice and a saved permission covers the next batch. It does not cover local file uploads, sends, batches that mix tools, rooms, guest requests, shared workspaces or routines. App permissions and the sandbox restrictions above still apply. Code subject to **Ask every time** still requires a decision for each run.
 
 ## Per-bot tool grants
 
@@ -319,4 +379,4 @@ A bot with no grant record at all keeps the legacy behavior: every tool on every
 
 Grants are enforced on the real tool names at call time (including batches inside the MULTI_EXECUTE meta-tool), the tool list offered to the model is filtered to the granted set, and every allow/deny writes a decision-log row. Refusals do not enumerate what else is granted. Paired phones see each bot's grants read-only in its profile (What this bot does → App tools); grants are assigned on the computer, never from a phone.
 
-Connected-app sends also follow the bot's **Permissions → Sending on your behalf** setting at every access level, including Full access. **Ask every time** requires approval for each send regardless of prompt language. **Send without asking** lets sends go out on their own, with no daily limit. A Full-access bot with no setting here sends without asking. Reading and drafting are not sends; below Full access, a call the app can't read always asks, even under Send without asking; at Full access it goes out without a card unless the rule is Ask every time. Two kinds of call ask every time whatever the level or the rule: code run in the apps' sandbox, and a tool that fetches a file (see the next two sections).
+Connected-app sends also follow the bot's **Permissions → Sending on your behalf** setting at every access level, including Full access. **Ask every time** requires approval for each send regardless of prompt language. **Send without asking** lets sends go out on their own, with no daily limit. A Full-access bot with no setting here sends without asking. Reading and drafting are not sends; below Full access, a call the app can't read always asks, even under Send without asking; at Full access it goes out without a card unless the rule is Ask every time. Below Full access on your own Composio key, and on the managed service, a file fetch asks unless you have [saved permission for the tool](#remember-one-tool-for-one-bot) in a personal chat. On My Cloud at Full access on the managed service the file is saved in the conversation's folder instead (see [File links in a tool's answer](#file-links-in-a-tools-answer)). At Full access on your own key, code follows this setting like a send, and a file fetch, which sends nothing, goes without asking (see [Running code in the apps' sandbox](#running-code-in-the-apps-sandbox) and [File links in a tool's answer](#file-links-in-a-tools-answer)).

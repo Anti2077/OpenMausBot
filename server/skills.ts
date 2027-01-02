@@ -1,13 +1,9 @@
 // Per-bot Agent Skills: imports keep their whole folder and land disabled; learned skills may add reviewed references/<topic>.md files.
 import { createHash, randomUUID } from "node:crypto";
 import {
-  closeSync,
-  constants,
   existsSync,
-  fstatSync,
   lstatSync,
   mkdirSync,
-  openSync,
   readdirSync,
   readFileSync,
   readlinkSync,
@@ -31,12 +27,12 @@ import { libraryGrantFor, librarySkillFilePath, librarySkillsForBot, listLibrary
 import { readManagedLinks, writeManagedLinks } from "./skill-link-registry.ts";
 import {
   directoryEntryState, entryExistsWithoutFollowing, formatKb, isSkillReferencePath, learnedSkillDirectoryMatches, publishReviewedRevision,
-  readReferenceFiles, referenceLimitError, referencePathError, REFERENCES_ADVICE, skillReferencesSha256, STAGED_SKILL_FILE_MAX_BYTES,
+  readReferenceFiles, readReviewedSkillMd, referenceLimitError, referencePathError, REFERENCES_ADVICE, skillReferencesSha256, STAGED_SKILL_FILE_MAX_BYTES,
 } from "./skill-storage.ts";
 import { workspaceDir } from "./workspace.ts";
 import { disableModelInvocationFromSkillMd, isSkillName, parseSkillMd, scanSkillTextWarnings, SKILL_FILE_MAX_BYTES, type ParsedSkill } from "../shared/skill-md.ts";
 
-export { DESCRIPTION_MAX, formatSkillScanWarning, isSkillName, parseSkillMd, scanSkillText, scanSkillTextWarnings, SKILL_FILE_MAX_BYTES, SKILL_NAME_MAX, type ParsedSkill, type SkillScanWarningCode } from "../shared/skill-md.ts";
+export { DESCRIPTION_MAX, formatSkillScanWarning, isSkillName, parseSkillMd, scanSkillText, scanSkillTextWarnings, SKILL_FILE_MAX_BYTES, SKILL_NAME_MAX } from "../shared/skill-md.ts";
 export { STAGED_SKILL_FILE_MAX_BYTES } from "./skill-storage.ts";
 
 export const INDEX_MAX_SKILLS = 100;
@@ -180,16 +176,16 @@ function skillStateDir(botId: string): string {
   return join(DATA_DIR, "skill-state", botId);
 }
 
-function manifestPath(botId: string): string {
+export function manifestPath(botId: string): string {
   return join(skillStateDir(botId), "skills.json");
 }
 
-function manifestFromFile(path: string): SkillManifest | null {
+export function manifestFromFile(path: string): SkillManifest | null {
   try {
     const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
     const result = skillManifestSchema.safeParse(parsed);
     if (!result.success) return null;
-    const manifest: SkillManifest = {};
+    const manifest: SkillManifest = Object.create(null);
     for (const [name, entry] of Object.entries(result.data)) {
       if (isSkillName(name)) manifest[name] = entry;
     }
@@ -202,14 +198,14 @@ function manifestFromFile(path: string): SkillManifest | null {
 export function readManifest(botId: string): SkillManifest {
   const securePath = manifestPath(botId);
   // Corrupt protected state fails closed; never fall back to the agent-writable legacy manifest.
-  if (existsSync(securePath)) return manifestFromFile(securePath) ?? {};
+  if (existsSync(securePath)) return manifestFromFile(securePath) ?? Object.create(null);
 
   const legacyRoot = existingSkillsRoot(botId);
-  if (!legacyRoot) return {};
+  if (!legacyRoot) return Object.create(null);
   const legacyPath = join(legacyRoot, "skills.json");
-  if (!existsSync(legacyPath)) return {};
-  const legacy = manifestFromFile(legacyPath) ?? {};
-  const migrated: SkillManifest = {};
+  if (!existsSync(legacyPath)) return Object.create(null);
+  const legacy: SkillManifest = manifestFromFile(legacyPath) ?? Object.create(null);
+  const migrated: SkillManifest = Object.create(null);
   for (const [name, entry] of Object.entries(legacy)) {
     // No workspace-authored bit may carry enablement into secure state.
     const {
@@ -485,7 +481,7 @@ function skillListing(botId: string, name: string, entry: SkillManifestEntry): S
     enabled: entry.enabled && intact,
     editable: entry.source.startsWith(LEARN_SOURCE_PREFIX) && Boolean(appliedStageId),
     warnings: intact ? visible.warnings : [...visible.warnings, "stored skill files changed after review — enablement is blocked"],
-    ...(disableModelInvocationFromSkillMd(intact ? readSkillFile(botId, name) : null) ? { disableModelInvocation: true as const } : {}),
+    ...(disableModelInvocationFromSkillMd(intact ? readEntrySkillFile(botId, name, entry) : null) ? { disableModelInvocation: true as const } : {}),
   };
 }
 
@@ -507,33 +503,13 @@ export function listSkills(botId: string): SkillListing[] {
 export function readSkillFile(botId: string, name: string): string | null {
   if (!isSkillName(name)) return null;
   const entry = readManifest(botId)[name];
-  if (!entry) return null;
+  return entry ? readEntrySkillFile(botId, name, entry) : null;
+}
+
+function readEntrySkillFile(botId: string, name: string, entry: SkillManifestEntry): string | null {
+  if (!isSkillName(name)) return null;
   const directory = skillDirectory(botId, name, entry);
-  if (!directory) return null;
-  let descriptor: number | null = null;
-  try {
-    const path = join(directory, "SKILL.md");
-    const before = lstatSync(path);
-    if (!before.isFile() || before.size > SKILL_FILE_MAX_BYTES) return null;
-    descriptor = openSync(path, constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW ?? 0));
-    const opened = fstatSync(descriptor);
-    if (
-      !opened.isFile() ||
-      opened.size > SKILL_FILE_MAX_BYTES ||
-      opened.dev !== before.dev ||
-      opened.ino !== before.ino
-    ) return null;
-    const text = readFileSync(descriptor, "utf8");
-    return createHash("sha256").update(text).digest("hex") === entry.sha256 ? text : null;
-  } catch {
-    return null;
-  } finally {
-    if (descriptor !== null) {
-      try {
-        closeSync(descriptor);
-      } catch {}
-    }
-  }
+  return directory ? readReviewedSkillMd(directory, entry.sha256) : null;
 }
 
 /** The whole folder comes in, within the limits; what is left out is reported in `skippedFiles`. */
@@ -697,7 +673,7 @@ const stagedSkillWriteSchema = z.object({
     ctx.addIssue({ code: "custom", message: "updated skills require their reviewed base revision" });
   }
 });
-const stagedStoreSchema = z.object({ writes: z.record(z.string(), stagedSkillWriteSchema) });
+export const stagedStoreSchema = z.object({ writes: z.record(z.string(), stagedSkillWriteSchema) });
 
 function stagedPath(botId: string): string {
   return join(skillStateDir(botId), "staged.json");
@@ -790,13 +766,9 @@ export function readSkillReferences(botId: string, name: string): Array<{ path: 
   }
 }
 
-function installedLearnedSkillMatches(
-  botId: string,
-  name: string,
-  entry: SkillManifestEntry,
-): boolean {
+function installedLearnedSkillMatches(botId: string, name: string, entry: SkillManifestEntry): boolean {
   const directory = skillDirectory(botId, name, entry);
-  return directory ? learnedSkillDirectoryMatches(directory, entry.sha256, entry.referencesSha256) : false;
+  return !!directory && learnedSkillDirectoryMatches(directory, entry.sha256, entry.referencesSha256);
 }
 
 function commitNewSkillFiles(
@@ -1131,6 +1103,13 @@ export function rejectStagedSkillWrite(
   return alreadyApplied ? { applied: true } : { rejected: true };
 }
 
+export function verifiedSkillRevision(botId: string, name: string, revision: string, sha256: string, referencesSha256?: string): SkillListing | null {
+  const entry = readManifest(botId)[name];
+  if (!entry || entry.appliedStageId !== revision || entry.sha256 !== sha256 ||
+      entry.referencesSha256 !== referencesSha256 || !installedLearnedSkillMatches(botId, name, entry)) return null;
+  return skillListing(botId, name, entry);
+}
+
 /** `onApplied` settles the card before the stage is deleted; a restart between them replays via appliedStageId. */
 export function applyStagedSkillWrite(
   botId: string,
@@ -1150,14 +1129,9 @@ export function applyStagedSkillWrite(
     const applied = Object.entries(readManifest(botId)).find(([, entry]) => entry.appliedStageId === id);
     if (!applied) return { error: "no such staged skill" };
     const [name, entry] = applied;
-    if (
-      (options.expectedSha256 && entry.sha256 !== options.expectedSha256) ||
-      !referencesExpected(entry.referencesSha256) ||
-      !installedLearnedSkillMatches(botId, name, entry)
-    ) {
-      return { error: "the installed learned skill no longer matches the reviewed content" };
-    }
-    const listing = skillListing(botId, name, entry);
+    const listing = referencesExpected(entry.referencesSha256) &&
+      verifiedSkillRevision(botId, name, id, options.expectedSha256 || entry.sha256, entry.referencesSha256);
+    if (!listing) return { error: "the installed learned skill no longer matches the reviewed content" };
     options.onApplied?.(listing);
     syncSkillLinks(botId);
     return listing;
@@ -1185,10 +1159,12 @@ export function applyStagedSkillWrite(
         baseAppliedStageId: staged.baseAppliedStageId!,
       });
   if ("error" in installed) return installed;
-  options.onApplied?.(installed);
+  const verified = verifiedSkillRevision(botId, staged.name, id, sha256, referencesSha256);
+  if (!verified) return { error: "Cannot confirm the installed skill revision. Check the current skill before retrying." };
+  options.onApplied?.(verified);
   delete store.writes[id];
   writeStaged(botId, store);
-  return installed;
+  return verified;
 }
 
 export function applySkillWriteWithReceipt(
@@ -1302,8 +1278,8 @@ export interface MigratableSkillCopy {
   intact: boolean;
 }
 
-export function listMigratableSkills(botId: string): MigratableSkillCopy[] {
-  return Object.entries(readManifest(botId))
+export function listMigratableSkills(botId: string, options?: { excludeAllBots?: boolean }): MigratableSkillCopy[] {
+  return Object.entries(readManifest(botId)).filter(([, entry]) => !options?.excludeAllBots || !entry.allBots)
     .map(([name, entry]) => ({
       name,
       directory: skillDirectory(botId, name, entry),

@@ -15,6 +15,7 @@ import { DISCOVERY_FALLBACK_TOOLS } from "./connector-discovery-fallback.ts";
 import { ARGUMENT_REFUSAL, argumentRefusalNote, fitArguments, fittedArgumentsNote, preservesNumericText } from "./connector-arguments.ts";
 import { annotateFailedCall } from "./connector-scope-hint.ts";
 import { withSignedOutHint } from "./connector-signed-out-hint.ts";
+import { relayFetch } from "./connector-relay-fetch.ts";
 import { AUTH_CONFIG_ID } from "../shared/connector-availability.ts";
 import { fitToolListResult } from "./mcp-tool-schema.ts";
 import { toolSchemaProfileFromEnv } from "./tool-schema-profile.ts";
@@ -22,7 +23,9 @@ import { capToolListResult, toolLimitFromEnv } from "./tool-count-limit.ts";
 import { toolsListResultForSessionShare } from "./tool-list-share.ts";
 import { noteToolsListed } from "./mcp-start-clock.ts";
 import { LIST_CACHE_ENV, createListFront, listWaitFromEnv, secretValues, type ListingNote } from "./mcp-list-front.ts";
+import { retryAfterSeconds } from "./retry-after.ts";
 import { readStdioLines } from "./stdio-lines.ts";
+import { FRESH_CONNECTION } from "./transient-retry.ts";
 
 type Json = Record<string, unknown>;
 
@@ -43,6 +46,7 @@ const RELAY_TIMEOUT_MS = 10 * 60_000;
 const TOOLS_LIST_RETRY_MS = 500;
 // Both listing attempts together: Antigravity's CLI drops a stdio server whose tool list is not back ~5 s after it starts.
 const TOOLS_LIST_BUDGET_MS = 3_000;
+const LONGEST_RETRY_WAIT_S = 5 * 60;
 
 function parsedHeaders(): Record<string, string> {
   try {
@@ -136,7 +140,7 @@ async function relay(message: Json, timeoutMs = RELAY_TIMEOUT_MS): Promise<Json 
   const deadline = Date.now() + timeoutMs;
   const sentSession = upstreamSessionId;
   try {
-    return await relayOnce(message, timeoutMs);
+    return await relayOnce(message, deadline);
   } catch (error) {
     // 404 on a transport id means the service dropped it (its Session was replaced): the id is dead for good, so open a
     // fresh transport and ask once more rather than fail every app call until this process restarts.
@@ -144,31 +148,40 @@ async function relay(message: Json, timeoutMs = RELAY_TIMEOUT_MS): Promise<Json 
     if (upstreamSessionId === sentSession) {
       upstreamSessionId = "";
       if (initializeMessage) {
-        await relayOnce(initializeMessage, Math.max(1, Math.min(INITIALIZE_RELAY_TIMEOUT_MS, deadline - Date.now())));
-        await relayOnce({ jsonrpc: "2.0", method: "notifications/initialized" }, Math.max(1, deadline - Date.now())).catch(() => {});
+        await relayOnce(initializeMessage, Math.min(deadline, Date.now() + INITIALIZE_RELAY_TIMEOUT_MS));
+        await relayOnce({ jsonrpc: "2.0", method: "notifications/initialized" }, deadline).catch(() => {});
       }
     }
-    return relayOnce(message, Math.max(1, deadline - Date.now()));
+    return relayOnce(message, deadline);
   }
 }
 
-async function relayOnce(message: Json, timeoutMs: number): Promise<Json | null> {
+/** A 429 does not prove that a write did not run: the next try is the AI's to make, and nothing is sent again from here. */
+function tooManyRequests(headers: Headers): string {
+  const seconds = Math.min(Math.ceil(retryAfterSeconds(headers) ?? 0), LONGEST_RETRY_WAIT_S);
+  const wait = seconds ? `${seconds} second${seconds === 1 ? "" : "s"}` : "a short wait";
+  return `There were too many requests to connected apps for a moment. The app is still connected and the person has nothing to fix. Try this call again after ${wait}.`;
+}
+
+async function relayOnce(message: Json, deadline: number): Promise<Json | null> {
   if (!UPSTREAM) throw new Error("connected apps are unavailable");
-  const response = await fetch(UPSTREAM, {
+  const response = await relayFetch(UPSTREAM, {
     method: "POST",
     headers: {
+      ...FRESH_CONNECTION,
       "content-type": "application/json",
       accept: "application/json, text/event-stream",
       ...upstreamHeaders,
+      "x-omb-relay-deadline": String(deadline),
       ...(upstreamSessionId ? { "mcp-session-id": upstreamSessionId } : {}),
     },
     body: JSON.stringify(message),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
+    signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())),
+  }, RELAY_TIMEOUT_MS);
   try {
     const nextSession = response.headers.get("mcp-session-id");
     if (nextSession) upstreamSessionId = nextSession;
-    if (!response.ok) throw Object.assign(new Error(`connector service returned HTTP ${response.status}`), { status: response.status });
+    if (!response.ok) throw Object.assign(new Error(response.status === 429 ? tooManyRequests(response.headers) : `connector service returned HTTP ${response.status}`), { status: response.status });
     return parseUpstream(await readBounded(response), message.id);
   } finally {
     await response.body?.cancel().catch(() => {});
@@ -248,6 +261,7 @@ async function showConnectorCards(items: ConnectorRequest[]): Promise<{ notes: s
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${TOKEN}` },
     body: JSON.stringify({ botId: BOT_ID, threadId: THREAD_ID, items, resumeKey: randomUUID() }),
+    redirect: "error",
     signal: AbortSignal.timeout(30_000),
   });
   const body = (await response.json().catch(() => ({}))) as { error?: unknown; authConfigNote?: unknown; connectedNote?: unknown; nothingToSignIn?: unknown };
@@ -262,6 +276,7 @@ async function findApps(query: string): Promise<string> {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${TOKEN}` },
     body: JSON.stringify({ botId: BOT_ID, threadId: THREAD_ID, query }),
+    redirect: "error",
     signal: AbortSignal.timeout(30_000),
   });
   const body = (await response.json().catch(() => ({}))) as { error?: unknown; text?: unknown };

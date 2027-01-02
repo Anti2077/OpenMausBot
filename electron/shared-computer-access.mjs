@@ -207,6 +207,11 @@ const hostEnvironment = () => standardHostEnvironment();
 
 export const validCommandSeconds = value => value === undefined || (Number.isInteger(value) && value >= 1 && value <= MAX_COMMAND_SECONDS);
 
+/** Windows PowerShell 5.1 escapes nothing in an argument it passes on, and puts it in quotes only if some white space in it
+ * follows an even number of `"`, escaped or not: the leading space makes sure of that. The newline keeps a last backslash
+ * from escaping the closing quote. */
+const powerShellArgument = text => ` ${text}\n`.replace(/(\\*)"/g, '$1$1\\"');
+
 export async function sharedCommand(command, cwd, signal, seconds = COMMAND_SECONDS) {
   if (typeof command !== "string" || !command.trim() || command.length > 8000) throw new Error("Give a command of at most 8000 characters");
   if (!validCommandSeconds(seconds)) throw new Error(`Give timeout_seconds as a whole number from 1 to ${MAX_COMMAND_SECONDS}`);
@@ -217,14 +222,15 @@ export async function sharedCommand(command, cwd, signal, seconds = COMMAND_SECO
     const windows = process.platform === "win32";
     // PowerShell searches third-party modules before its own cmdlets, so a cold `echo` can exhaust the deadline: prefer built-ins
     // first and avoid cmdlets in the outer wrapper. A ScriptBlock wrapper would lose native failure status, so a child CLI runs
-    // the original text under a UTF-8 console code page.
+    // the original text under a UTF-8 console code page. It gets the text as -Command: with -EncodedCommand, Windows PowerShell
+    // 5.1 writes errors and progress to a pipe as CLIXML, even with -OutputFormat Text.
     const script = windows
-      ? `try { [Console]::OutputEncoding = [Text.Encoding]::UTF8; $OutputEncoding = [Text.Encoding]::UTF8 } catch { }; $env:PSModulePath = "$PSHOME\\Modules;$env:PSModulePath"; if ($env:SystemRoot -and [IO.File]::Exists("$env:SystemRoot\\System32\\chcp.com")) { $null = & "$env:SystemRoot\\System32\\chcp.com" 65001 2>$null }; & "$PSHOME\\powershell.exe" -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand '${Buffer.from(command, "utf16le").toString("base64")}'; exit $LASTEXITCODE`
+      ? `try { [Console]::OutputEncoding = [Text.Encoding]::UTF8; $OutputEncoding = [Text.Encoding]::UTF8 } catch { }; $env:PSModulePath = "$PSHOME\\Modules;$env:PSModulePath"; if ($env:SystemRoot -and [IO.File]::Exists("$env:SystemRoot\\System32\\chcp.com")) { $null = & "$env:SystemRoot\\System32\\chcp.com" 65001 2>$null }; $command = $env:OMB_LENT_COMMAND; $env:OMB_LENT_COMMAND = $null; & "$PSHOME\\powershell.exe" -NoProfile -NonInteractive -Command $command; exit $LASTEXITCODE`
       : command;
     const child = spawn(windows ? "powershell.exe" : "/bin/sh", windows ? ["-NoProfile", "-NonInteractive", "-Command", script] : ["-c", script], {
       cwd, detached: !windows, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
       // Without PATHEXT, PowerShell treats even .exe files as documents; PYTHONIOENCODING keeps redirected Python streams in UTF-8 without altering default file open() encodings.
-      env: { ...hostEnvironment(), ...(PATH ? { PATH } : {}), ...(windows ? { PYTHONIOENCODING: "utf-8" } : {}) },
+      env: { ...hostEnvironment(), ...(PATH ? { PATH } : {}), ...(windows ? { PYTHONIOENCODING: "utf-8", OMB_LENT_COMMAND: powerShellArgument(command) } : {}) },
     });
     const chunks = []; let bytes = 0; let reason; let keepOutput = false; let settled = false;
     const graces = [];
@@ -259,8 +265,16 @@ export async function sharedCommand(command, cwd, signal, seconds = COMMAND_SECO
   });
 }
 
+// CUA 0.88.1 on Windows dropped get_screen_size. The earlier result used physical pixels, as clicks do.
+const primarySizeTool = {
+  name: "get_screen_size",
+  description: "Read the primary display size in physical pixels and its scale factor.",
+  inputSchema: { type: "object", properties: { session: { type: "string" } }, additionalProperties: false },
+};
+const primaryDisplay = async () => (await import("electron")).screen.getPrimaryDisplay();
+
 /** Persistent transport: Cua observation references survive to the next call. Ending sharing closes this, not the app's daemon. */
-export function createSharedCua(connection, { platform = process.platform, t } = {}) {
+export function createSharedCua(connection, { platform = process.platform, t, display = primaryDisplay } = {}) {
   const child = spawn(connection.mcpCommand, connection.mcpArgs, {
     stdio: ["pipe", "pipe", "ignore"], windowsHide: true,
     env: { ...hostEnvironment(), ...connection.mcpEnv },
@@ -297,6 +311,7 @@ export function createSharedCua(connection, { platform = process.platform, t } =
     child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
   });
   let driver;
+  let supplyPrimarySize = false;
   const ready = request("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "omb-shared-desktop", version: "1" } }).then(answer => {
     driver = answer?.serverInfo;
     child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
@@ -307,12 +322,26 @@ export function createSharedCua(connection, { platform = process.platform, t } =
       await ready; signal.throwIfAborted();
       if (operation.action === "computer_tools") {
         const listed = await request("tools/list", {}, signal);
-        return text({ ...listed, tools: lentScreenToolListing(listed?.tools) });
+        const tools = lentScreenToolListing(listed?.tools);
+        supplyPrimarySize = platform === "win32" && tools.length > 0 && !listed.nextCursor &&
+          !tools.some(tool => tool.name === primarySizeTool.name);
+        if (supplyPrimarySize) tools.push(primarySizeTool);
+        return text({ ...listed, tools });
       }
       if (typeof operation.tool_name !== "string" || !operation.tool_name) throw new Error("Choose a tool from computer_tools first");
       // Every tool and argument is checked here: nothing the server sends reaches the driver unless a lent screen accepts it.
       const lent = lentScreenArguments(operation.tool_name, operation.arguments);
       if (lent.error) throw new Error(lent.error);
+      if (supplyPrimarySize && operation.tool_name === primarySizeTool.name) {
+        const { size, scaleFactor } = await display();
+        signal.throwIfAborted();
+        if (closed) throw new Error("Computer sharing stopped");
+        const width = Math.round(size.width * scaleFactor), height = Math.round(size.height * scaleFactor);
+        return {
+          ...text(`✅ Main display: ${width}x${height} pixels @ ${scaleFactor}x`),
+          structuredContent: { width, height, scale_factor: scaleFactor },
+        };
+      }
       if (typesInOneBurst(platform, driver?.version, operation.tool_name, lent.arguments)) {
         return typeOneCharacterAtATime((name, args) => request("tools/call", { name, arguments: args }, signal), lent.arguments);
       }

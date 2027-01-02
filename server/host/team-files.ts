@@ -17,8 +17,6 @@ export const TEAM_FILES_DIR = "team-files";
 /** The team's library of templates, one folder of Team files (server/team-templates.ts): its admins' to change. */
 export const TEAM_FILES_TEMPLATES = "templates";
 export const TEAM_FILES_ACTIVITY = "team-files-activity.json";
-/** Where every bot's box has the folder. */
-export const TEAM_FILES_IN_BOX = "/team-files";
 export const TEAM_FILES_CAP_BYTES = 5 * 1024 ** 3;
 export const TEAM_FILES_UPLOAD_MAX_BYTES = 100 * 1024 ** 2;
 /** A folder with more entries than this is not compared around a turn: its changes go unrecorded rather than slow it. */
@@ -29,7 +27,6 @@ const USAGE_TTL_MS = 10_000;
 const STAGING = join("tmp", "team-files-uploads");
 
 import type { TeamFileAction } from "../../shared/team-files.ts";
-export type { TeamFileAction };
 
 /** One change: who (a person, a bot working for a person, or a bot alone), what and when. */
 export interface TeamFileChange {
@@ -358,6 +355,12 @@ export function createTeamFiles(options: TeamFilesOptions) {
       if (inside(to, from)) throw new TeamFilesError(400, "bad_path", "A folder can't go inside itself.");
       const source = resolve(from, "any");
       if (!mayRemove(from, actor)) throw new TeamFilesError(403, "forbidden", "Only an admin, or whoever uploaded it, can rename this.");
+      if (source.stat!.isDirectory() && !actor.admin) {
+        // A member's own folder moves only when everything in it is theirs too: another person's file does not move with it.
+        const owners = readActivity().owners;
+        const others = [...(walk()?.files.keys() ?? [])].filter((path) => inside(path, from) && owners[path] !== actor.person);
+        if (others.length) throw new TeamFilesError(403, "forbidden", "That folder has other people's files in it: only an admin can rename it.");
+      }
       mayAdd(to, actor);
       if (dirname(to) !== "." && dirname(to) !== "") resolve(dirname(to), "folder");
       const target = resolve(to, "absent");

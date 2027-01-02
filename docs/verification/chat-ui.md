@@ -93,6 +93,17 @@ The permanent form of this recipe is `scripts/testing/control-omb-ui.e2e.test.ts
 OMB_UI_E2E=1 pnpm exec vitest run scripts/testing/control-omb-ui.e2e.test.ts
 ```
 
+CI's renderer smoke runs it with the other browser tests, two files at once,
+against one bundle of the page instead of a dev server for each launch:
+
+```sh
+previews=$(mktemp -d)
+node --experimental-strip-types scripts/testing/prepare-ui-tests.ts "$previews"
+OMB_PREVIEW_BUNDLE="$previews" OMB_VITEST_WORKERS=2 OMB_UI_E2E=1 pnpm exec vitest run scripts/testing/control-omb-ui.e2e.test.ts
+```
+
+Build the bundle again after a change to the renderer: the tests read it as it is.
+
 A run of two real steps or more (a command that changed something, an app
 action, a file written, a page opened) also floats the **Skill Burger** card in
 the chat's corner: one layer per step, the ask on its top bun, and **Add skill**
@@ -160,6 +171,33 @@ the refusal case replaces only that disposable page's clipboard writer.
 | Before: small icon-only actions | After: labeled touch controls |
 | --- | --- |
 | ![Before at 390px](assets/mobile-code-blocks/before-390.png) | ![After at 390px](assets/mobile-code-blocks/after-390.png) |
+
+## Structured reply reading rhythm
+
+```sh
+OMB_UI_E2E=1 pnpm exec vitest run scripts/testing/chat-reading-layout-ui.e2e.test.ts
+```
+
+The recipe sends one fixed Markdown reply through the disposable fake-engine
+server and measures the real renderer in Simple and Advanced modes, Midnight
+and Daylight, at 1440px and 800px. Paragraphs, lists and code blocks have an
+8px top-level rhythm, a following heading has 16px, adjacent list items have
+4px, and the first heading has no top margin. It also checks table and RTL
+rendering, the three chat text sizes, horizontal overflow and browser errors.
+Screenshots and the measured values are kept in `chat-reading-layout/` beside
+the fixture log, or under `OMB_CHAT_LAYOUT_EVIDENCE_DIR` when set.
+
+Each comparison has the before image on the left and the after image on the
+right, at 1440px above and 800px below. The narrow captures are padded to keep
+the two rows aligned.
+
+| Midnight, Simple | Midnight, Advanced |
+| --- | --- |
+| ![Midnight Simple before and after](assets/chat-reading-layout/midnight-simple.png) | ![Midnight Advanced before and after](assets/chat-reading-layout/midnight-advanced.png) |
+
+| Daylight, Simple | Daylight, Advanced |
+| --- | --- |
+| ![Daylight Simple before and after](assets/chat-reading-layout/daylight-simple.png) | ![Daylight Advanced before and after](assets/chat-reading-layout/daylight-advanced.png) |
 
 ## Thinking timer across thread switches
 
@@ -239,6 +277,38 @@ fake Codex app-server, and `FAKE_CODEX_COMMAND`, `FAKE_CODEX_COMMAND_OUTPUT`
 (JSON chunks), `FAKE_CODEX_COMMAND_OUTPUT_MS` and `FAKE_CODEX_COMMAND_GATE`
 script its command. A bot moved to the `codex` instance then shows `last
 output just now` and the command's last two lines in the card.
+
+A tool call that has run for two minutes is named on the line with its time, in both
+modes ("Working in Linear · still running, 10 min"), and that takes the place of the
+silence below: Claude Code reports a running tool every 30 seconds, so its turn never
+goes silent. The time spent waiting for the person's answer or for a computer is not
+counted. The calls below never return until the release file exists:
+
+```sh
+FAKE_CLAUDE_TOOL_CALLS='[{"name":"mcp__linear__list_issues","input":{"team":"x"},"ok":true,"hold":true,"release":"/tmp/omb-release"}]' \
+node --experimental-strip-types scripts/control-omb.ts ui launch --mode happy
+```
+
+When the turn has sent nothing at all for two minutes, the line says so in both
+modes ("nothing new for 3 min"), counted from its last frame, never from before
+the turn. It says nothing while no turn has started (a room waiting for a member
+busy elsewhere), the bot waits for the person's answer or the connection is down,
+and counts again after a reconnect that had to reload the chat. For a bot in another
+place (My Cloud or an own server) that place's stream must also have brought a frame
+or a ping in the last 40 seconds, and the count starts again after any gap in it.
+These replies say one sentence and then go silent for 15 minutes:
+
+```sh
+FAKE_CLAUDE_REPLIES='[["I will build it now.","Done."]]' FAKE_CLAUDE_STREAM_CADENCE=400:900000 \
+FAKE_CLAUDE_TOOL_CALLS='[]' node --experimental-strip-types scripts/control-omb.ts ui launch --mode happy
+```
+
+A reply the server holds back until it is checked (a goal lead's turn, a Chief's
+review of a fresh thread's result) counts too: while it is written, `/api/events`
+carries an `item.updated` frame at most every 15 seconds, with none of its words.
+With a long reply, `FAKE_CLAUDE_STREAM_CADENCE=12:200` and a message sent with
+`"mode": "goal"`, three minutes of writing show no silence text. `kill -STOP` on the
+fake engine shows it about two minutes later.
 
 ## A reply as it streams
 

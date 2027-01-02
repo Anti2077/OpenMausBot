@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import test from "node:test";
 
 import {
-  installDesktopNotifications, parseNotificationOutcome, readWindowsNotificationsOff, refusedBySystem, SETTINGS_URL, systemNotificationState,
+  installDesktopNotifications, parseNotificationState, readWindowsNotificationsOff, refusedBySystem, SETTINGS_URL, systemNotificationState,
 } from "./desktop-notifications.mjs";
 
 const CLOUD = "https://studio.example.com", COMPUTER = "http://127.0.0.1:8799";
@@ -20,11 +20,15 @@ function world({ shown = CLOUD, supported = true, mayNotify = true, picture = as
     close() { this.closed = true; this.emit("close"); }
     static isSupported() { return supported; }
   }
-  const at = { shown, now: 1_000 };
+  const at = { shown, now: 1_000, closed: false };
   const mainFrame = { url: `${shown}/` };
   const webContents = {
     mainFrame, isLoadingMainFrame: () => at.shown === null, getURL: () => `${at.shown}/somewhere`,
-    send: (channel, target) => { assert.equal(channel, "desktop-notifications:open"); log.push(`open ${target.botId}/${target.threadId}`); },
+    send: (channel, target) => {
+      if (channel === "desktop-notifications:deny") return log.push(["deny", target]);
+      assert.equal(channel, "desktop-notifications:open");
+      log.push(`open ${target.botId}/${target.threadId}`);
+    },
   };
   const handlers = new Map();
   const asked = [], opened = [], files = new Map(saved === null ? [] : [["state.json", saved]]);
@@ -33,7 +37,7 @@ function world({ shown = CLOUD, supported = true, mayNotify = true, picture = as
     Notification: Banner,
     nativeImage: { createFromBuffer: (buffer) => ({ isEmpty: () => buffer.length === 0, bytes: buffer.length }) },
     fetch: async (url) => { asked.push(url); const body = await picture(url); return { ok: body !== null, arrayBuffer: async () => new TextEncoder().encode(body ?? "").buffer }; },
-    window: () => ({ isDestroyed: () => false, webContents }), mayNotify: () => mayNotify,
+    window: () => (at.closed ? null : { isDestroyed: () => false, webContents }), mayNotify: () => mayNotify,
     reveal: () => log.push("reveal"), openPlace: (origin) => log.push(`place ${origin}`), now: () => at.now,
     platform, windowsOff, openExternal: (url) => opened.push(url), stateFile: () => "state.json",
     fs: { readFileSync: (file) => { if (!files.has(file)) throw new Error("ENOENT"); return files.get(file); }, writeFileSync: (file, text) => files.set(file, text) },
@@ -43,11 +47,67 @@ function world({ shown = CLOUD, supported = true, mayNotify = true, picture = as
   return {
     ...installed, at, banners, log, asked, opened, files, fromPage, webContents,
     show: (note = NOTE, event = fromPage) => call("show", event, note),
+    choose: (choices, event = fromPage) => call("choices", event, choices),
     status: (event = fromPage) => call("status", event),
     test: (event = fromPage) => call("test", event, { title: "Test", body: "It works" }),
     openSettings: (event = fromPage) => call("open-settings", event),
   };
 }
+
+const CARD = { threadId: NOTE.threadId, requestId: "tool:1", messageId: "card-1" };
+const APPROVAL = { ...NOTE, denial: { ...CARD, label: "Decline" } };
+
+test("the only button denies once without opening the thread", async () => {
+  for (const platform of ["darwin", "win32"]) {
+    const w = world({ platform });
+    await w.show(APPROVAL);
+    const banner = w.banners[0];
+    assert.deepEqual(banner.options.actions, [{ type: "button", text: "Decline" }]);
+    banner.emit("action", { actionIndex: 1 }, 0);
+    assert.deepEqual(w.log, ["show"]);
+    banner.emit("action", platform === "darwin" ? { actionIndex: 0 } : {}, 0);
+    banner.emit("action", { actionIndex: 0 });
+    assert.deepEqual(w.log, ["show", ["deny", CARD]]);
+  }
+});
+
+test("Windows Action Center keeps only the current, undismissed toast actionable after timeout", async () => {
+  const w = world({ platform: "win32" });
+  for (const reason of ["userCanceled", "applicationHidden", "replaced", "active"]) {
+    await w.show(APPROVAL);
+    const toast = w.banners.at(-1);
+    toast.emit("close", { reason: "timedOut" });
+    if (reason === "replaced") await w.show(APPROVAL);
+    else if (reason !== "active") toast.emit("close", { reason });
+    toast.emit("action", { actionIndex: 0 });
+    assert.equal(w.log.filter(Array.isArray).length, reason === "active" ? 1 : 0);
+  }
+  assert.deepEqual(w.log.at(-1), ["deny", CARD]);
+});
+
+test("Linux, ordinary banners and malformed targets only open the thread", async () => {
+  for (const [platform, note] of [["linux", APPROVAL], ["darwin", NOTE], ...[{ requestId: "" }, { label: " " }, { threadId: "other" }, { messageId: null }]
+    .map((change) => ["darwin", { ...APPROVAL, denial: { ...APPROVAL.denial, ...change } }])]) {
+    const w = world({ platform });
+    await w.show(note);
+    assert.equal(w.banners[0].options.actions, undefined);
+    w.banners[0].emit("click");
+    assert.deepEqual(w.log, ["show", "reveal", "open scout/work-thread"]);
+  }
+});
+
+test("replaced and dismissed banners cannot deny, and a switched place only opens the original thread", async () => {
+  const w = world();
+  await w.show(APPROVAL);
+  await w.show(APPROVAL);
+  w.banners[0].emit("action", { actionIndex: 0 });
+  w.banners[1].close();
+  w.banners[1].emit("action", { actionIndex: 0 });
+  await w.show(APPROVAL);
+  w.at.shown = COMPUTER;
+  w.banners[2].emit("action", { actionIndex: 0 });
+  assert.deepEqual(w.log, ["show", "show", "show", "reveal", `place ${CLOUD}`]);
+});
 
 test("a click with the place on screen raises the window and opens the thread", async () => {
   const w = world();
@@ -206,6 +266,12 @@ test("the bridge asks main, and holds a click that comes back before the page ha
   assert.deepEqual(invoked.at(-1), ["desktop-notifications:show", NOTE]);
   const target = { botId: "scout", threadId: "work-thread" };
   channels.get("desktop-notifications:open")({}, target);
+  const denied = [];
+  const stopDenials = api.desktopNotifications.onDeny((card) => denied.push(card));
+  channels.get("desktop-notifications:deny")({}, CARD);
+  stopDenials();
+  channels.get("desktop-notifications:deny")({}, CARD);
+  assert.deepEqual(denied, [CARD]);
   const heard = [];
   const stop = api.desktopNotifications.onOpen((seen) => heard.push(seen));
   assert.deepEqual(heard, [target]);
@@ -228,11 +294,11 @@ test("the system's state: only what a banner's show or failed said, and macOS be
 });
 
 test("the last answer is read back only in its own shape", () => {
-  assert.equal(parseNotificationOutcome('{"v":1,"last":"shown"}'), "shown");
-  assert.equal(parseNotificationOutcome('{"v":1,"last":"failed"}'), "failed");
-  assert.equal(parseNotificationOutcome('{"v":2,"last":"shown"}'), null);
-  assert.equal(parseNotificationOutcome('{"v":1,"last":"maybe"}'), null);
-  assert.equal(parseNotificationOutcome("not json"), null);
+  assert.equal(parseNotificationState('{"v":1,"last":"shown"}').last, "shown");
+  assert.equal(parseNotificationState('{"v":1,"last":"failed"}').last, "failed");
+  assert.equal(parseNotificationState('{"v":2,"last":"shown"}').last, null);
+  assert.equal(parseNotificationState('{"v":1,"last":"maybe"}').last, null);
+  assert.equal(parseNotificationState("not json").last, null);
 });
 
 test("Windows' switch for all notifications is read from the registry, and anything unreadable is unknown", async () => {
@@ -252,7 +318,7 @@ test("a test the system showed turns the status on and is kept for the next laun
   const w = world();
   assert.deepEqual(await w.status(), { state: "unasked", settings: true });
   assert.deepEqual(await w.test(), { state: "on", settings: true, tested: "shown" });
-  assert.equal(w.files.get("state.json"), '{"v":1,"last":"shown"}');
+  assert.equal(JSON.parse(w.files.get("state.json")).last, "shown");
   assert.deepEqual(await world({ saved: w.files.get("state.json") }).status(), { state: "on", settings: true });
 });
 
@@ -261,7 +327,7 @@ test("on macOS a first refusal may be its question still open; a second one is b
   assert.deepEqual(await w.test(), { state: "asking", settings: true, tested: "failed", detail: "refused" });
   assert.equal(w.files.has("state.json"), false);
   assert.deepEqual(await w.test(), { state: "blocked", settings: true, tested: "failed", detail: "refused" });
-  assert.equal(w.files.get("state.json"), '{"v":1,"last":"failed"}');
+  assert.equal(JSON.parse(w.files.get("state.json")).last, "failed");
   assert.equal((await world({ answer: "failed", saved: '{"v":1,"last":"shown"}' }).test()).state, "blocked", "turned off after it worked");
 });
 
@@ -321,4 +387,73 @@ test("only the window's own page may read the status, send a test or open the sy
   assert.deepEqual(w.opened, [SETTINGS_URL.darwin]);
   assert.equal(await world({ platform: "linux" }).openSettings(), false);
   assert.equal(await world({ supported: false }).test().then((answer) => answer.state), "unsupported");
+});
+
+const FINISHED = { kind: "done", botId: "scout", botName: "Scout", threadId: "work-thread", title: "Scout finished", body: "Results in", avatarUrl: "/face.png" };
+const ALL_ON = { sounds: true, finished: true, reports: true };
+
+test("with no window open, a finished run shows once and its click opens the window at that chat", async () => {
+  const w = world({ shown: COMPUTER, picture: async () => "face" });
+  await w.choose(ALL_ON);
+  w.at.closed = true;
+  assert.equal(await w.notified(COMPUTER, FINISHED), true);
+  assert.equal(w.banners.length, 1);
+  const { title, body, silent, icon } = w.banners[0].options;
+  assert.deepEqual({ title, body, silent, icon: Boolean(icon) }, { title: "Scout finished", body: "Results in", silent: false, icon: true });
+  assert.deepEqual(w.asked, [`${COMPUTER}/face.png`]);
+  w.banners[0].emit("click");
+  assert.deepEqual(w.log, ["show", "reveal"]);
+  w.at.closed = false;
+  w.arrived();
+  assert.deepEqual(w.log, ["show", "reveal", "open scout/work-thread"]);
+});
+
+test("with no window open, the switches the place's page last kept still decide, over a restart too", async () => {
+  const w = world({ shown: COMPUTER });
+  await w.choose({ sounds: false, finished: false, reports: true });
+  const again = world({ shown: COMPUTER, saved: w.files.get("state.json") });
+  again.at.closed = true;
+  assert.equal(await again.notified(COMPUTER, FINISHED), false);
+  assert.equal(await again.notified(COMPUTER, { ...FINISHED, routine: true }), true);
+  assert.equal(await again.notified(COMPUTER, { ...FINISHED, kind: "approval" }), true);
+  assert.deepEqual(again.banners.map((banner) => banner.options.silent), [true, true]);
+  assert.equal(await again.notified(CLOUD, { ...FINISHED, routine: true }), false, "another place has its own switches, not reported yet");
+});
+
+test("with no window open, a suggestion goes by the finished switch, and an urgent one shows past it and stays", async () => {
+  const w = world({ shown: COMPUTER });
+  await w.choose({ sounds: true, finished: false, reports: true });
+  w.at.closed = true;
+  const suggestion = { ...FINISHED, kind: "suggestion" };
+  assert.equal(await w.notified(COMPUTER, suggestion), false);
+  assert.equal(await w.notified(COMPUTER, { ...suggestion, urgent: "today" }), true);
+  assert.equal(await w.notified(COMPUTER, { ...FINISHED, kind: "approval" }), true);
+  assert.deepEqual(w.banners.map((banner) => banner.closed), [false, false]);
+});
+
+for (const [name, saved] of [
+  ["no file, as after an update", null],
+  ["no place in the file", '{"v":1,"last":"shown"}'],
+  ["a corrupt file", '{"v":1,"last":"shown","choices":{"http://127.0.0.1:87'],
+  ["a place with a switch missing", JSON.stringify({ v: 1, last: null, choices: { [COMPUTER]: { sounds: true, finished: true } } })],
+  ["a place that is not an object", JSON.stringify({ v: 1, last: null, choices: { [COMPUTER]: null } })],
+]) test(`with no window open, nothing shows until the place's page reported its switches: ${name}`, async () => {
+  const w = world({ shown: COMPUTER, saved });
+  w.at.closed = true;
+  for (const frame of [FINISHED, { ...FINISHED, routine: true }, { ...FINISHED, kind: "approval" }]) assert.equal(await w.notified(COMPUTER, frame), false);
+  assert.equal(w.banners.length, 0);
+  w.at.closed = false;
+  await w.choose(ALL_ON);
+  w.at.closed = true;
+  assert.equal(await w.notified(COMPUTER, FINISHED), true);
+  assert.equal(await world({ shown: COMPUTER, saved: w.files.get("state.json") }).notified(COMPUTER, FINISHED), true, "kept for the next launch");
+});
+
+test("only the window's own page keeps its place's switches, and they leave the system's last answer alone", async () => {
+  const w = world({ shown: COMPUTER, saved: '{"v":1,"last":"shown"}' });
+  const off = { sounds: false, finished: false, reports: false };
+  await w.choose(off);
+  await w.choose(ALL_ON, { sender: {}, senderFrame: { url: `${COMPUTER}/` } });
+  await w.choose({ sounds: "no", finished: true });
+  assert.deepEqual(JSON.parse(w.files.get("state.json")), { v: 1, last: "shown", choices: { [COMPUTER]: off } });
 });

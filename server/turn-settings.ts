@@ -3,10 +3,21 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, rmdirSync,
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { claudeUserMcpEnabled, mcpCallTimeoutMinutes, type AppConfig } from "./config.ts";
+import { isEngineDisabled } from "./disabled-engines.ts";
 import { correctiveRounds } from "./host/loop-guard.ts";
 
 export function claudeUserSkillsEnabled(cfg: AppConfig): boolean {
-  return cfg.features?.claudeUserSkills === true;
+  return !isEngineDisabled("claudeAgent", cfg) && cfg.features?.claudeUserSkills === true;
+}
+
+/** Codex bots load ~/.codex/skills and ~/.agents/skills unless this is turned off. */
+export function codexUserSkillsEnabled(cfg: AppConfig): boolean {
+  return !isEngineDisabled("codex", cfg) && cfg.features?.codexUserSkills !== false;
+}
+
+/** The personal-skills switches as the config status reports them. */
+export function userSkillsStatus(cfg: AppConfig): { claudeUserSkills: boolean; codexUserSkills: boolean } {
+  return { claudeUserSkills: claudeUserSkillsEnabled(cfg), codexUserSkills: codexUserSkillsEnabled(cfg) };
 }
 
 /** A folder whose `.claude/skills` links to the person's own `~/.claude/skills`, for Claude Code's `--add-dir`: each skill
@@ -127,6 +138,7 @@ export function forgetClaudeUserSkillsDir(dataDir: string): void {
 export function settingsTurnFields(cfg: AppConfig, dataDir: string, restrictsMcp: boolean, home = homedir(), cwd?: string): {
   mcpFromUserConfig: boolean;
   userSkillsDir?: string;
+  codexUserSkills?: false;
   mcpCallTimeoutMs: number;
   toolErrorCorrectiveRounds: number;
 } {
@@ -135,6 +147,7 @@ export function settingsTurnFields(cfg: AppConfig, dataDir: string, restrictsMcp
   return {
     mcpFromUserConfig: claudeUserMcpEnabled(cfg) && !restrictsMcp,
     ...(userSkillsDir ? { userSkillsDir } : {}),
+    ...(codexUserSkillsEnabled(cfg) ? {} : { codexUserSkills: false as const }),
     mcpCallTimeoutMs: mcpCallTimeoutMinutes(cfg) * 60_000,
     toolErrorCorrectiveRounds: correctiveRounds(cfg),
   };

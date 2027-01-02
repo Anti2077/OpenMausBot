@@ -1,14 +1,20 @@
 import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { request } from "node:http";
+import { createServer, request } from "node:http";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import {
   advertisedWebhookBase,
+  createTunnelRequestHandler,
+  doorBaseUrl,
   listenWebhookIngress,
   MAX_WEBHOOK_BODY_BYTES,
+  startWebhookIngress,
+  webhookPublicUrlForEdge,
   webhookCredential,
+  webhookReach,
   type WebhookIngress,
 } from "./webhook-ingress.ts";
 import { WebhookManager } from "./webhooks.ts";
@@ -51,6 +57,46 @@ afterAll(async () => {
 });
 
 describe("webhook-only ingress", () => {
+  it("advertises only an edge that carries hook traffic, unless the operator set one", () => {
+    expect(webhookPublicUrlForEdge({ edge: true, publicUrl: "https://bots.example.com/" })).toBe("https://bots.example.com");
+    expect(webhookPublicUrlForEdge({ edge: false, publicUrl: "https://bots.example.com" })).toBeUndefined();
+    expect(webhookPublicUrlForEdge({ configured: "https://hooks.example.com", edge: true, publicUrl: "https://bots.example.com" }))
+      .toBe("https://hooks.example.com");
+  });
+
+  it("routes only POST hook deliveries through a tunnel edge and keeps every other request on the app", async () => {
+    const calls: string[] = [];
+    const tunnel = createServer(createTunnelRequestHandler({
+      webhook: (_req, res) => {
+        calls.push("webhook");
+        res.writeHead(202).end("hook");
+      },
+      app: (_req, res) => {
+        calls.push("app");
+        res.writeHead(401).end("app");
+      },
+    }));
+    await new Promise<void>((resolve) => tunnel.listen(0, "127.0.0.1", resolve));
+    const address = tunnel.address();
+    if (!address || typeof address === "string") throw new Error("expected a TCP address");
+    const base = `http://127.0.0.1:${address.port}`;
+    try {
+      expect((await fetch(`${base}/hooks/wh_build/secret`, { method: "POST", body: "{}" })).status).toBe(202);
+      for (const [method, path] of [
+        ["GET", "/hooks/wh_build/secret"],
+        ["POST", "/health"],
+        ["POST", "/api/bots"],
+        ["POST", "/hooks/not-a-webhook/secret"],
+        ["POST", "/hooks/wh_build/../api/bots"],
+      ] as const) {
+        expect((await fetch(`${base}${path}`, { method, body: method === "POST" ? "{}" : undefined })).status).toBe(401);
+      }
+      expect(calls).toEqual(["webhook", "app", "app", "app", "app", "app"]);
+    } finally {
+      await new Promise<void>((resolve) => tunnel.close(() => resolve()));
+    }
+  });
+
   it("does not record or enqueue incoming webhooks during workspace backup", async () => {
     const gate = new WorkspaceBackupMaintenance();
     const guarded = await listenWebhookIngress(manager, { port: 0, claimRequest: () => gate.request() });
@@ -204,6 +250,19 @@ describe("webhook-only ingress", () => {
     expect(oversized.status).toBe(413);
     expect(manager.listAttempts().filter((attempt) => attempt.webhookId === manager.list().find((webhook) => webhook.endpointId === endpointId)?.id && attempt.outcome === "rejected").length).toBeGreaterThanOrEqual(3);
   });
+
+  it("takes the workspace claim only for a delivery it has authenticated", async () => {
+    let claims = 0;
+    const guarded = await listenWebhookIngress(manager, { port: 0, claimRequest: () => { claims += 1; return () => {}; } });
+    try {
+      expect((await fetch(`${guarded.baseUrl}/hooks/${endpointId}/wrong`, { method: "POST", body: "{}" })).status).toBe(401);
+      expect(claims).toBe(0);
+      expect((await fetch(`${guarded.baseUrl}/hooks/${endpointId}/${secret}`, { method: "POST", body: "{}" })).status).toBe(202);
+      expect(claims).toBe(1);
+    } finally {
+      await new Promise<void>((resolve) => guarded.server.close(() => resolve()));
+    }
+  });
 });
 
 describe("malformed requests", () => {
@@ -291,16 +350,59 @@ describe("requests with a wrong secret", () => {
   }, 60_000);
 });
 
+describe("who can send to a webhook address", () => {
+  it.each([
+    ["http://127.0.0.1:8800", "computer"],
+    ["http://127.8.0.1:8800", "computer"],
+    ["http://localhost:8080", "computer"],
+    ["http://[::1]:8800", "computer"],
+    ["http://[::ffff:127.0.0.1]:8800", "computer"],
+    ["http://192.168.1.20:8800", "network"],
+    ["https://10.0.0.5", "network"],
+    ["http://[fd12:3456::1]:8800", "network"],
+    ["http://studio.local:8800", "network"],
+    ["http://100.101.102.103:8800", "network"],
+    ["http://studio.tail1234.ts.net:8800", "network"],
+    ["https://studio.tail1234.ts.net", "network"],
+    ["https://studio.tail1234.ts.net.", "network"],
+    ["http://studio.tail1234.ts.net.:8800", "network"],
+    ["https://bots.example.com", "internet"],
+    ["http://203.0.113.7:8800", "internet"],
+  ])("%s: %s", (baseUrl, reach) => {
+    expect(webhookReach(baseUrl)).toBe(reach);
+  });
+
+  it("goes with the address: this computer without a public address, the internet with one", async () => {
+    for (const [publicBaseUrl, reach] of [[undefined, "computer"], ["https://bots.example.com", "internet"]] as const) {
+      const { webhookIngress, webhookIngressStatus } = await startWebhookIngress(manager, { port: 0, publicBaseUrl });
+      expect(webhookIngressStatus()).toEqual({ available: true, baseUrl: webhookIngress!.baseUrl, reach });
+      await new Promise<void>((resolve) => webhookIngress!.server.close(() => resolve()));
+    }
+  });
+});
+
 describe("advertised base URL", () => {
   it("hands senders the public base instead of the loopback listener", async () => {
     const proxied = await listenWebhookIngress(manager, { port: 0, publicBaseUrl: "https://bots.example.com/" });
     try {
       expect(proxied.baseUrl).toBe("https://bots.example.com");
+      expect(proxied.localBaseUrl).toBe(`http://127.0.0.1:${proxied.port}`);
       expect(proxied.host).toBe("127.0.0.1");
       const credential = webhookCredential(proxied.baseUrl, endpointId, secret);
       expect(credential.endpointUrl).toBe(`https://bots.example.com/hooks/${endpointId}`);
       const health = await fetch(`http://127.0.0.1:${proxied.port}/health`);
       expect(health.status).toBe(200);
+    } finally {
+      await new Promise<void>((resolve) => proxied.server.close(() => resolve()));
+    }
+  });
+
+  it("keeps a door's base on the receiver while the tunnel carries hook deliveries only", async () => {
+    const proxied = await listenWebhookIngress(manager, { port: 0, publicBaseUrl: "https://bots.example.com/" });
+    try {
+      expect(doorBaseUrl(proxied, true)).toBe(`http://127.0.0.1:${proxied.port}`);
+      expect(doorBaseUrl(proxied, false)).toBe("https://bots.example.com");
+      expect(doorBaseUrl(null, true)).toBeUndefined();
     } finally {
       await new Promise<void>((resolve) => proxied.server.close(() => resolve()));
     }
@@ -331,6 +433,21 @@ describe("advertised base URL", () => {
     } finally {
       await new Promise<void>((resolve) => receiver.server.close(() => resolve()));
       await new Promise<void>((resolve) => receiver.socketServer?.close(() => resolve()) ?? resolve());
+    }
+  });
+
+  // Every open chat page comes back at once after a restart, and Caddy answers 502 for each one the socket's queue can't take.
+  it.runIf(process.platform === "linux")("takes a thousand connections at the same moment on its Unix socket", async () => {
+    const socketPath = join(dir, "crowd.sock");
+    const receiver = await listenWebhookIngress(manager, { port: 0, socketPath });
+    try {
+      const pages = Array.from({ length: 1_000 }, () => connect(socketPath));
+      const refused = await Promise.all(pages.map((page) => new Promise<Error | undefined>((resolve) => page.once("connect", () => resolve(undefined)).once("error", resolve))));
+      for (const page of pages) page.destroy();
+      expect(refused.filter(Boolean)).toEqual([]);
+    } finally {
+      await new Promise<void>((resolve) => receiver.server.close(() => resolve()));
+      await new Promise<void>((resolve) => receiver.socketServer!.close(() => resolve()));
     }
   });
 

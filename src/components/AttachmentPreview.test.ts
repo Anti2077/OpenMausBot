@@ -8,7 +8,6 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   AttachedFileChips,
-  AttachedImageGallery,
   AttachmentPreviewDialog,
   AttachmentThumbnail,
   MarkdownImagePreview,
@@ -16,7 +15,6 @@ import {
   canonicalDownloadFilename,
   contentDispositionFilename,
   externalImageHost,
-  imageGalleryLayout,
   isExternalImageSource,
   messageImagePreviewUrl,
   previewImage,
@@ -53,12 +51,10 @@ describe("attachment image navigation", () => {
     expect(previewKeyAction("ArrowRight", 3)).toBe("next");
     expect(previewKeyAction("ArrowRight", 1)).toBeNull();
     expect(previewKeyAction("Enter", 3)).toBeNull();
-  });
-
-  it("uses compact responsive grids for one, two, and many images", () => {
-    expect(imageGalleryLayout(1)).toContain("grid-cols-1");
-    expect(imageGalleryLayout(2)).toContain("grid-cols-2");
-    expect(imageGalleryLayout(3)).toContain("sm:grid-cols-3");
+    expect(previewKeyAction("+", 1)).toBe("zoom-in");
+    expect(previewKeyAction("=", 1)).toBe("zoom-in");
+    expect(previewKeyAction("-", 1)).toBe("zoom-out");
+    expect(previewKeyAction("0", 1)).toBe("zoom-reset");
   });
 });
 
@@ -103,6 +99,27 @@ describe("attachment download filenames", () => {
     expect(safeDownloadFilename(`bad\u202ename\ud800.txt`)).toBe("badname.txt");
   });
 
+  it("protects Windows device names with superscript digits without changing ordinary digits in names", () => {
+    expect(safeDownloadFilename("com¹.pdf")).toBe("_com¹.pdf");
+    expect(safeDownloadFilename("LPT²")).toBe("_LPT²");
+    expect(canonicalDownloadFilename({ contentDisposition: "attachment; filename*=UTF-8''Com%C2%B3.tar.gz" })).toBe("_Com³.tar.gz");
+    expect(safeDownloadFilename("COM⁴.txt")).toBe("COM⁴.txt");
+    expect(safeDownloadFilename("area².pdf")).toBe("area².pdf");
+  });
+
+  it("only reads filename parameters outside quoted values", () => {
+    expect(contentDispositionFilename(
+      `attachment; filename="report; filename*=UTF-8''notes; final.pdf"; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf`,
+    )).toBe("résumé.pdf");
+    expect(contentDispositionFilename(
+      'attachment; description="draft\\"; filename=notes.txt; v2"; filename=real.pdf',
+    )).toBe("real.pdf");
+    expect(contentDispositionFilename('attachment; filename="part; name.pdf"')).toBe("part; name.pdf");
+    expect(contentDispositionFilename('attachment; filename=""')).toBe("download");
+    expect(contentDispositionFilename("attachment; filename=plain.pdf; filename*=UTF-8''")).toBe("plain.pdf");
+    expect(contentDispositionFilename("attachment; filename=plain.pdf; filename*=UTF-8''bad%ZZ")).toBe("plain.pdf");
+  });
+
   it("uses a safe fallback when the response has no filename", () => {
     expect(canonicalDownloadFilename({
       fallback: "../reports/quarterly?.pdf",
@@ -142,25 +159,22 @@ describe("external image privacy", () => {
 
 describe("attachment preview surfaces", () => {
   it("keeps a stable loading tile and the original image name", () => {
-    const html = renderToStaticMarkup(createElement(AttachedImageGallery, {
-      paths: [{
-        path: "/store/123e4567-e89b-12d3-a456-426614174000.png",
-        name: "Launch artwork.png",
-        private: true,
-      }],
+    const html = renderToStaticMarkup(createElement(AttachmentThumbnail, {
+      image: { src: "/api/attachments/one.png", name: "Launch artwork.png" },
+      onPreview: () => undefined,
     }));
 
     expect(html).toContain("aspect-[4/3]");
     expect(html).toContain("Loading Launch artwork.png");
     expect(html).toContain("Preview attached image Launch artwork.png");
-    expect(html).toContain("/api/attachments/123e4567-e89b-12d3-a456-426614174000.png");
     expect(html).toContain("loading=\"lazy\"");
     expect(html).not.toContain("fetchPriority=\"high\"");
   });
 
-  it("can prioritize a newly sent image without making old galleries eager", () => {
-    const html = renderToStaticMarkup(createElement(AttachedImageGallery, {
-      paths: ["/store/123e4567-e89b-12d3-a456-426614174000.png"],
+  it("loads a prioritized image eagerly", () => {
+    const html = renderToStaticMarkup(createElement(AttachmentThumbnail, {
+      image: { src: "/api/attachments/one.png", name: "one.png" },
+      onPreview: () => undefined,
       eager: true,
     }));
 
@@ -278,8 +292,19 @@ describe("messageFileOutsideWorkspace", () => {
       .mockImplementationOnce(async () => opened()));
     const message = { threadId: "t", messageId: "m" };
     try {
-      await expect(messageFileOutsideWorkspace("C:\\outside\\a.js", message, new AbortController().signal)).resolves.toBe(true);
-      await expect(messageFileOutsideWorkspace("inside/a.js", message, new AbortController().signal)).resolves.toBe(false);
+      await expect(messageFileOutsideWorkspace("C:\\outside\\a.js", message, new AbortController().signal)).resolves.toEqual({ outside: true, canOpenOutside: false });
+      await expect(messageFileOutsideWorkspace("inside/a.js", message, new AbortController().signal)).resolves.toEqual({ outside: false, canOpenOutside: false });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("messageFileOutsideWorkspace on a file the owner may open by itself", () => {
+  it("passes on the route's canOpenOutside", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ code: "outside_workspace", canOpenOutside: true }), { status: 403, headers: { "content-type": "application/json" } })));
+    try {
+      await expect(messageFileOutsideWorkspace("H:\\project\\board.png", { threadId: "t", messageId: "m" }, new AbortController().signal)).resolves.toEqual({ outside: true, canOpenOutside: true });
     } finally {
       vi.unstubAllGlobals();
     }
@@ -462,6 +487,13 @@ describe("image preview wheel", () => {
       return { x, y, scale };
     };
     try {
+      await wheel(-200);
+      const fit = document.querySelectorAll<HTMLButtonElement>("[role=dialog] header button")[1]!;
+      fit.focus();
+      await act(async () => { fit.click(); });
+      expect(fit.getAttribute("aria-disabled")).toBe("true");
+      expect(document.activeElement).toBe(fit);
+      expect(picture().style.transform).toBe("");
       const zoomIn = await wheel(-200);
       expect(zoomIn.defaultPrevented).toBe(true);
       const { x, y, scale } = zoom();

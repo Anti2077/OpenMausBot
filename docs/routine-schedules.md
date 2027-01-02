@@ -114,11 +114,15 @@ use an appropriate event/webhook workflow instead of a fake weekly schedule.
   routines. There is no external always-on scheduling service: the schedule
   runs inside the app on your computer — it is not Grok's or anyone's cloud —
   so a sleeping computer or a quit app runs nothing, and the app cannot wake
-  a sleeping Mac. The desktop app does the one thing it can: while plugged
-  in, it keeps the computer from idle-sleeping for the hour before a due
-  routine and while one runs (Automations → *Keep this computer awake for
-  routines*, on by default; a closed lid still sleeps). For true 24/7, run
-  OpenMausBot on a VPS — see [deploy-vps.md](deploy-vps.md).
+  a sleeping Mac. The desktop app does the one thing it can: it keeps the
+  computer from idle-sleeping while a bot works, plugged in or on battery,
+  and lets go about a minute after; while plugged in, also for the hour
+  before a due routine and while a due run's cloud computer wakes
+  (Automations → *Keep this computer awake while bots work and for scheduled
+  automations*, on by default). A closed lid still sleeps, a bot waiting for
+  an answer holds nothing, and some Windows laptops on battery still sleep a
+  few minutes after their usual time. For true 24/7, run OpenMausBot on a VPS
+  — see [deploy-vps.md](deploy-vps.md).
 - Catching up after downtime (the app closed, the computer asleep, a Cloud
   home off or restarting): for each routine, the newest occurrence that came
   due meanwhile runs late, if it is no more than 12 hours past its time, and
@@ -136,6 +140,15 @@ use an appropriate event/webhook workflow instead of a fake weekly schedule.
   run's start (a pass ended after the run came due), the row says that
   instead ("…because the scheduler was held up starting another run") and the
   occurrences passed over are not counted as missed in the health report.
+  **Missed while offline** (the routine's editor, under *Stop a run after*):
+  *Run once when back online* is the default and is what is described above.
+  *Skip missed runs* runs none of them: every occurrence that came due while
+  nothing could start it closes on one Missed row that is shown as already
+  seen, and the routine waits for its next scheduled time. With *Run once
+  when back online* you can also choose how late the newest one may still be
+  (30 minutes to 7 days; 12 hours when left unset). A routine with checks
+  always runs its one check however late it is found, and a "when my limit
+  resets" routine ignores this setting.
   Queued/running/waiting work for the same cron routine does not accumulate
   overlapping copies (a run is waiting while teammates still owe it results on
   the job runtime, docs/runtime-contract.md §9).
@@ -248,8 +261,8 @@ use an appropriate event/webhook workflow instead of a fake weekly schedule.
   ("Stopped: this run ran longer than the 3-hour limit"), and the schedule
   carries on. A run that had already delivered its report keeps it: its row
   says the work was partly done. A routine may set its own limit, 5 minutes to 24 hours: that one
-  counts the time since the run started, less the time its approvals and
-  questions were open. Without one, the default applies to every run, whether
+  counts the time since the run started, less the time its approvals,
+  questions and cards were open. Without one, the default applies to every run, whether
   the schedule, an event or **Run now** started it: 3 hours of work for a
   bot's run, 12 hours for a room goal's run (which stays running across every
   member's turn). A server whose routines run longer may set another default
@@ -289,6 +302,13 @@ use an appropriate event/webhook workflow instead of a fake weekly schedule.
   nobody's answer, the run stops with "Stopped: nobody answered the approval to
   use …" and the routine-failed notification. A run still waiting when its
   routine's next occurrence is due gives way to that occurrence.
+- A card the bot leaves in the chat (an app to connect, a sign-in, a password)
+  is a wait for you too: the log says "Waiting for your answer in its chat",
+  and the time it waits does not count toward the routine's own limit. A
+  routine with checks or a script, or one an event starts, has no next
+  occurrence to give way to. Once its card has waited 30 minutes and keeps back
+  the next run, its run stops with "Stopped: nobody answered in its chat, and
+  the next run was waiting", and the items it held go back to the next check.
 - An unattended run (scheduled, webhook or Run now) recovers from a passing
   failure by itself, the same on the desktop, a headless server and a Cloud
   home (`server/routine-recovery.ts`):
@@ -307,10 +327,19 @@ use an appropriate event/webhook workflow instead of a fake weekly schedule.
     out" in self-hosting.md), and the owner hears once that the bot is using it.
   - Signed out, out of credit, payment required, a usage limit nothing can carry
     on from, or an engine that needs setting up: no retry. The owner gets one
-    notification per bot and cause saying what to do, and no more until one of
-    that bot's runs completes. A usage limit that says when it resets (Claude
-    Code does) puts the run back for just after the reset, if that is within
-    12 hours.
+    notification per bot and cause saying what to do. While that bot's runs keep
+    failing on it, one more comes about once a day, with how many have failed
+    since; a run that gets through ends it. The bot's Chief hears only of the
+    first. A usage limit that says when it
+    resets (Claude Code does) puts the run back for just after the reset, if
+    that is within 12 hours.
+  - A run that posts in a room or works on a goal is never started again by
+    itself, because its message is already in the conversation. A room's bot with
+    a backup AI of its own answers on that one in the same run; a goal in a
+    bot's own chat does not move to a backup. When only you can fix the cause,
+    you get one notification in the same way. It is the routine's, so the
+    routine's bot decides whether you get it, and it names the bot that was
+    refused. The next scheduled run tries again.
   - The log says what happened ("Retried after the engine stalled ·
     Completed"), and each routine shows "N of M runs OK this week".
 - Existing one-time, daily/weekday and interval schedules are not migrated or

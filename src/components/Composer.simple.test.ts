@@ -81,7 +81,7 @@ function expectBotButton(button: HTMLElement | null, color: Bot["color"]) {
 const sendButton = () => container.querySelector<HTMLButtonElement>('button[aria-label="Send message"]');
 
 /** This Mac app's own Show and tell bridge, as the Settings switch uses it. */
-function pointBridge(start: { available: boolean; enabled: boolean }) {
+function pointBridge(start: { available: boolean; enabled: boolean; paired?: boolean; pointScope?: string }) {
   let now = { ...start, accessibility: true };
   const bridge = { state: vi.fn(async () => now), set: vi.fn(async (enabled: boolean) => (now = { ...now, enabled })) };
   vi.stubGlobal("ogb", { pointAndAsk: bridge });
@@ -125,13 +125,41 @@ describe("the Simple composer in a bot chat", () => {
     render({ bot });
     await settle();
     openPlus();
-    expect([...menu()!.querySelectorAll("[data-menu-key]")].map((row) => row.textContent)).toEqual(["Attach files", "Work until done", "Show and tell"]);
+    expect([...menu()!.querySelectorAll("[data-menu-key]")].map((row) => row.textContent)).toEqual(["Attach files", "Work until done", "Show and tell⌃⌥"]);
+    expect(item("show-and-tell")!.querySelector("kbd")?.textContent).toBe("⌃⌥");
     click(item("show-and-tell"));
     await settle();
     expect(bridge.set).toHaveBeenCalledWith(true);
     expect(localStorage.getItem("openmausbot.pointBot.v1")).toBe(bot.id);
     expect(container.querySelector("[data-show-and-tell-hint]")?.textContent).toBe("Hold ⌃⌥ and point at anything");
     expect(document.body.querySelector("[role=dialog]")).toBeNull();
+  });
+
+  it("chooses the composer bot only for its pairing", async () => {
+    const pointScope = "a".repeat(64);
+    const bridge = pointBridge({ available: true, enabled: false, paired: true, pointScope });
+    localStorage.setItem("openmausbot.pointBot.v1", "previous");
+    render({ bot });
+    await settle();
+    openPlus();
+    click(item("show-and-tell"));
+    await settle();
+    expect(bridge.set).toHaveBeenCalledWith(true, pointScope);
+    expect(localStorage.getItem("openmausbot.pointBot.v1." + pointScope)).toBe(bot.id);
+    expect(localStorage.getItem("openmausbot.pointBot.v1")).toBe("previous");
+  });
+
+  it("ignores an open Show and tell menu after a server switch", async () => {
+    const bridge = pointBridge({ available: true, enabled: false, paired: true, pointScope: "a".repeat(64) });
+    render({ bot });
+    await settle();
+    openPlus();
+    const pointScope = "b".repeat(64);
+    bridge.state.mockResolvedValueOnce({ available: true, enabled: false, accessibility: true, paired: true, pointScope });
+    click(item("show-and-tell"));
+    await settle();
+    expect(bridge.set).not.toHaveBeenCalled();
+    expect(localStorage.getItem("openmausbot.pointBot.v1." + pointScope)).toBeNull();
   });
 
   it("leaves Show and tell out where it cannot run, and in a room", async () => {
@@ -209,8 +237,8 @@ describe("the Simple composer in a bot chat", () => {
     restoreComposerDraft(`bot:${bot.id}:${bot.threadId}`, { text: "and this", attachments: [] });
     render({ bot: { ...bot, busy: true } });
     expect(container.querySelector("textarea")!.getAttribute("placeholder")).toBe("Message Atlas");
-    const send = container.querySelector<HTMLButtonElement>('button[aria-label="Sends when Atlas is done"]')!;
-    expect(send.getAttribute("title")).toBe("Sends when Atlas is done");
+    const send = container.querySelector<HTMLButtonElement>('button[aria-label="Change what Atlas is doing"]')!;
+    expect(send.getAttribute("title")).toMatch(/^Change what Atlas is doing · .+Queue$/);
   });
 
   it("rounds its corners in from 22 to 18 once the message takes a second line", () => {
@@ -337,6 +365,12 @@ describe("the Simple composer in a group chat", () => {
     expect(container.querySelector("[data-goal-chip]")).toBeNull();
   });
 
+  it("is for a reply where it stands under one message", () => {
+    render({ group: room, members: [bot, peer], replies: true });
+    const field = container.querySelector("textarea")!;
+    expect([field.getAttribute("placeholder"), field.getAttribute("aria-label")]).toEqual(["Reply…", "Reply"]);
+  });
+
   it("keeps the room's @ hint only when the room answers to mentions", () => {
     render({ group: { ...room, defaultResponder: { kind: "mentions" } }, members: [bot, peer] });
     expect(container.querySelector("textarea")!.getAttribute("placeholder")).toBe("Message Launch planning (@ to bring a bot in)");
@@ -369,6 +403,7 @@ it.each([false, true])("keeps Call for a shared viewer without Stop permission (
   const shared: Bot = { ...bot, tasks: [{ threadId: bot.threadId, title: "Shared", createdAt: 1, busy: !waiting, waitingForTeammates: waiting, askedBy: { id: "other-person", name: "Other person" } }] };
   restoreComposerDraft(`bot:${bot.id}:${bot.threadId}`, { text: "Follow-up from another viewer", attachments: [] });
   render({ bot: shared });
+  if (!waiting) expect(container.querySelector('button[aria-label="Sends when Atlas is done"]')).not.toBeNull();
   expect(container.querySelector('[aria-label="Stop this turn"]')).toBeNull();
   expect(fixture.call).toMatchObject({ bot: { id: "atlas" }, placement: "composer" });
 });

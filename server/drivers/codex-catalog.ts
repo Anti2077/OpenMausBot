@@ -12,6 +12,7 @@ import { codexHome, codexReadArgs } from "./codex-identity.ts";
 import { MODEL_ID, SEP, TIERED_ID, codexTierOf } from "./codex-tier.ts";
 import { unconfirmedModelCatalog } from "../startup-model-catalog.ts";
 import { codexLocalProviderArgs, mergeLocalInject } from "./local-inject.ts";
+import { JSON_BODY_LIMIT_BYTES, readBoundedJson } from "./openai-chat-fetch.ts";
 
 export const STATIC_CODEX_MODELS: ModelCatalog = {
   default: "gpt-5.6-sol",
@@ -63,11 +64,28 @@ export function decodeCodexSelection(id: string | null | undefined): {
   return { model: id, modelProvider: OFFICIAL_CODEX_PROVIDER, ...(fastByDefault.has(id) ? {} : { serviceTier: "default" }) };
 }
 
+export interface CodexSessionRoute {
+  routedProvider?: string;
+  plan?: boolean;
+}
+
 /** The model and provider a thread is started or resumed with: a routed (company or endpoint) instance and a ChatGPT plan
  * name their own, any other follows the model's selection. */
-export function codexThreadSelection(route: { routedProvider?: string; plan: boolean }, model: string | null | undefined): { model?: string | null; modelProvider: string | null; serviceTier?: string } {
+export function codexThreadSelection(route: CodexSessionRoute, model: string | null | undefined): { model?: string | null; modelProvider: string | null; serviceTier?: string } {
   if (route.routedProvider) return { model, modelProvider: route.routedProvider };
   return route.plan ? { model, modelProvider: "openai_chatgpt_plan" } : decodeCodexSelection(model);
+}
+
+/** Fast/Ultrafast service tiers apply per turn on the same base model; any other change starts a fresh thread. */
+export function codexModelsCompatible(
+  previous: string | null | undefined,
+  next: string | null | undefined,
+  route: CodexSessionRoute = {},
+): boolean {
+  if (!previous || !next || previous === next) return true;
+  const from = codexThreadSelection(route, previous);
+  const to = codexThreadSelection(route, next);
+  return from.modelProvider === to.modelProvider && from.model === to.model;
 }
 
 /** Starts Codex on the chosen model's provider. codex-cli 0.167.0 refuses a turn whose thread provider differs from its
@@ -270,6 +288,7 @@ interface CodexProvider {
   name?: string;
   baseUrl?: string;
   envKey?: string;
+  modelCatalogUrl?: string;
 }
 
 interface CodexToml {
@@ -324,6 +343,7 @@ function parseCodexToml(text: string): CodexToml {
     if (key === "name") section.name = value;
     if (key === "base_url") section.baseUrl = value;
     if (key === "env_key") section.envKey = value;
+    if (key === "model_catalog_url") section.modelCatalogUrl = value;
   }
   return result;
 }
@@ -407,6 +427,83 @@ function idsFromModelsPayload(payload: unknown): string[] {
   });
 }
 
+/** The longest display name a gateway's /models row may contribute: gateway-controlled text shown to
+ * instance-list readers, so it is bounded apart from the catalog body. Longer names fall back to the id. */
+export const ENDPOINT_DISPLAY_NAME_LIMIT = 200;
+
+/** A direct endpoint's /models catalog: each row's id (or slug) mapped to its human-readable display name. Rows
+ * without a usable name, or a failed fetch, contribute nothing so callers fall back to raw ids. */
+export async function fetchEndpointModelLabels(
+  url: string,
+  apiKey: string | undefined,
+  fetchImpl: typeof fetch = fetch,
+): Promise<Map<string, string>> {
+  const labels = new Map<string, string>();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4000);
+  timer.unref?.();
+  try {
+    const response = await fetchImpl(`${url.replace(/\/$/, "")}/models`, {
+      signal: controller.signal,
+      redirect: "error",
+      ...(apiKey ? { headers: { Authorization: `Bearer ${apiKey}` } } : {}),
+    });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      return labels;
+    }
+    const payload = await readBoundedJson(response, JSON_BODY_LIMIT_BYTES);
+    const records = Array.isArray(payload)
+      ? payload
+      : payload && typeof payload === "object" && Array.isArray((payload as { models?: unknown }).models)
+        ? (payload as { models: unknown[] }).models
+        : payload && typeof payload === "object" && Array.isArray((payload as { data?: unknown }).data)
+          ? (payload as { data: unknown[] }).data
+          : [];
+    for (const record of records) {
+      if (!record || typeof record !== "object") continue;
+      const row = record as { slug?: unknown; id?: unknown; display_name?: unknown };
+      const id = typeof row.slug === "string" && row.slug ? row.slug : typeof row.id === "string" ? row.id : "";
+      const label = typeof row.display_name === "string" && row.display_name.trim() ? row.display_name.trim() : "";
+      // A display name is gateway-controlled text shown to instance-list readers: keep it short, or fall back to the id.
+      if (id && label && label.length <= ENDPOINT_DISPLAY_NAME_LIMIT) labels.set(id, label);
+    }
+  } catch {
+    return labels;
+  } finally {
+    // Abort even on the success path: an unconsumed body must not outlive the timer.
+    controller.abort();
+    clearTimeout(timer);
+  }
+  return labels;
+}
+
+/** A direct endpoint's picker catalog: the configured raw ids labeled from the gateway's /models display names,
+ * falling back to the id even after an earlier successful refresh. Ids, the default model and validation
+ * stay the configured raw ids. */
+export async function fetchEndpointModelCatalog(
+  endpoint: { url: string; models: string[] },
+  apiKey: string | undefined,
+  fetchImpl: typeof fetch = fetch,
+): Promise<ModelCatalog> {
+  const labels = await fetchEndpointModelLabels(endpoint.url, apiKey, fetchImpl);
+  return {
+    default: endpoint.models[0],
+    options: endpoint.models.map(id => ({ id, label: labels.get(id) ?? id, custom: true })),
+  };
+}
+
+/** A manual refresh can overtake discovery started when the instance was created. */
+export function endpointCatalogRefresh(endpoint: { url: string; models: string[] } | undefined, apiKey: string | undefined, publish: (catalog: ModelCatalog) => void) {
+  let latest = 0;
+  return async () => {
+    if (!endpoint) return;
+    const generation = ++latest;
+    const catalog = await fetchEndpointModelCatalog(endpoint, apiKey);
+    if (generation === latest) publish(catalog);
+  };
+}
+
 async function probeProviderModels(
   provider: CodexProvider,
   env: Record<string, string | undefined>,
@@ -422,9 +519,10 @@ async function probeProviderModels(
   const timer = setTimeout(() => controller.abort(), 1000);
   timer.unref?.();
   try {
-    const response = await fetchImpl(url, { signal: controller.signal, headers });
+    // Never replay the provider key to wherever a redirect points.
+    const response = await fetchImpl(url, { signal: controller.signal, headers, redirect: "error" });
     if (!response.ok) return [];
-    return idsFromModelsPayload(await response.json());
+    return idsFromModelsPayload(await readBoundedJson(response, JSON_BODY_LIMIT_BYTES));
   } catch {
     return [];
   } finally {
@@ -444,10 +542,12 @@ export async function readCodexModelCatalog(
   return catalog;
 }
 
-/** codex-cli 0.171.0 lists the models of `model_catalog_json` in place of OpenAI's and sends them to the configured provider. */
-function catalogFileProvider(config: CodexToml): string | null {
+/** Codex lists a custom provider's `model_catalog_json` (0.171.0) or `model_catalog_url` (0.166.0) in place of OpenAI's. */
+function catalogListingProvider(config: CodexToml): string | null {
   const provider = config.modelProvider;
-  if (!config.modelCatalogJson || !provider || provider === OFFICIAL_CODEX_PROVIDER || !PROVIDER_ID.test(provider)) return null;
+  if (!provider || provider === OFFICIAL_CODEX_PROVIDER || !PROVIDER_ID.test(provider)) return null;
+  const catalogUrl = config.providers.find((entry) => entry.id === provider)?.modelCatalogUrl;
+  if (!config.modelCatalogJson && !catalogUrl) return null;
   return provider;
 }
 
@@ -464,11 +564,17 @@ async function catalogAround(
   if (!mainText) return mergeLocalInject(official, env, fetchImpl);
 
   const main = parseCodexToml(mainText);
-  const listingProvider = listedByCli ? catalogFileProvider(main) : null;
+  const listingProvider = listedByCli ? catalogListingProvider(main) : null;
   const listed = listingProvider ? official.options.filter((option) => codexTierOf(option.id) === null) : [];
   if (listingProvider) official = { default: encodeCodexSelection(listingProvider, official.default), options: [] };
   const known = new Map(main.providers.map((provider) => [provider.id, provider]));
   const named = collectCatalogNames(home);
+  if (listingProvider) {
+    for (const option of listed) {
+      const encoded = encodeCodexSelection(listingProvider, option.id);
+      if (option.label && !named.has(encoded)) named.set(encoded, option.label);
+    }
+  }
   const extras: Array<{ provider: string; model: string; effortLevels?: readonly EffortLevel[] }> = [];
 
   const remember = (provider: string | undefined, model: string | undefined, effortLevels?: readonly EffortLevel[]) => {

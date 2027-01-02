@@ -4,6 +4,8 @@ export type CloudRemoveOutcome = "removed" | "refused" | "gone" | "unsupported" 
 export interface CloudAccountState {
   status: "signed-out" | "connecting" | "connected" | "reauth-required" | "unavailable";
   message?: string;
+  /** Why the browser sign-in could not start. */
+  failure?: import("./cloud-signin.mjs").CloudSignInStartFailure;
   enrollment?: { userCode: string; expiresAt: number };
   account?: { id: string; email: string };
   deviceId?: string;
@@ -31,7 +33,9 @@ export interface CloudAccountState {
    * Absent from an older Admin, whose `machine` and `teams` say everything. */
   clouds?: import("./cloud-list.mjs").CloudListEntry[];
   /** With `clouds`: whether the Admin opens another Cloud's checkout now, and why not. */
-  addCloud?: { canAdd: true } | { canAdd: false; blocked: CloudAddBlock };
+  /** `trialDays`: the days of free trial adding a Cloud of each team plan starts now ({ team: 1 }; 0: none, charged from
+   * today), by the add checkout's own rule; absent while the Admin doesn't say (an older one). */
+  addCloud?: ({ canAdd: true } | { canAdd: false; blocked: CloudAddBlock }) & { trialDays?: Record<string, number> };
   /** With `clouds`, for the account a Team plan with organizations is billed to: whether ＋ may add one to it now. */
   organizations?: import("./cloud-list.mjs").CloudOrganizations;
   /** The newest OpenMausBot release the Admin knows, while it follows releases (with `clouds`); absent otherwise. */
@@ -86,7 +90,9 @@ export type CloudRenewalResult =
  * in only in the browser (single sign-on there, or an older Admin). */
 export type CloudSignInStart =
   | { outcome: "sent"; email: string; expiresAt: number; resendAt: number; /** False: new accounts are closed, so only an existing one gets a code. */ signupOpen: boolean }
-  | { outcome: import("./cloud-signin.mjs").CloudSignInStartFailure }
+  | { outcome: "invalid-email" | Exclude<import("./cloud-signin.mjs").CloudSignInStartFailure, "check-email"> }
+  /** The Admin's word that the address can't get mail; `suggestion`: the spelling it thinks was meant. */
+  | { outcome: "check-email"; suggestion?: string }
   | import("./cloud-signin.mjs").CloudSignInBlocked;
 /** `signed-in`: stored and read like the browser sign-in; `wrong-code` says
  * the tries left; `expired` needs a new code. */
@@ -204,7 +210,7 @@ export interface AccountsBridge {
   /** Add another account: the active account goes on until this succeeds. The attempt and the token stay in main. */
   addStart(email: string): Promise<CloudSignInStart>;
   addVerify(code: string): Promise<AccountAddResult>;
-  addBrowser(): Promise<{ outcome: "browser" | "failed"; code?: string }>;
+  addBrowser(): Promise<{ outcome: "browser" | "unreachable" | "rate-limited" | "failed"; code?: string }>;
   addReopen(): Promise<void>;
   /** How the browser's way ended, asked once the list changes: null until it has. */
   addResult(): Promise<{ outcome: "switched" | "added" | "already" | "failed"; email?: string } | null>;
@@ -278,7 +284,6 @@ export declare function cloudTarget(env?: Record<string, string | undefined>): {
 };
 export declare const CHECKOUT_SOURCES: readonly string[];
 export declare const UPGRADE_SOURCES: readonly string[];
-export declare const CLOUD_CANCEL_ANSWERS: readonly CloudCancelAnswer[];
 /** The survey as main sends it (trimmed; words without a reason as `other`), or null when it says nothing or isn't one. */
 export declare const INSTALLATION_REMOVED: "installation_removed";
 export declare function cancelSurvey(input: unknown): { answer: CloudCancelAnswer; expected?: string; improve?: string } | null;
@@ -386,8 +391,8 @@ export interface CloudAccountClient {
    * sign-in or when the Admin doesn't take it yet. */
   reportMoveStatus(report: import("./move-status.mjs").MoveStatusReport): Promise<boolean>;
   growDisk(sizeGb: number): Promise<{ supported: false } | { supported: true; refused: true } | { supported: true; disk: { gb: number; maxGb: number } }>;
-  /** This sign-in's own X research relay access while its plan is paid; null without one. */
-  xResearchAccess(): Promise<{ url: string; token: string } | null>;
+  /** This sign-in's own relay access for X research, or for meeting routing, while its plan includes it; null without one. */
+  xResearchAccess(meeting?: boolean): Promise<{ url: string; token: string } | null>;
   pagesAccess(): Promise<{ url: string; token: string } | null>;
   /** GET /api/cloud/desktop/updates-consent, as the Admin answers it (updates-consent.mjs parseAccountConsent reads it). */
   updatesConsent(): Promise<unknown>;

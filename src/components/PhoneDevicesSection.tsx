@@ -29,11 +29,6 @@ export {
   showTunnelRetiredNotice,
 };
 
-export interface CompanionPanelStatus {
-  label: string;
-  good: boolean;
-}
-
 export interface TailscalePairingStatus {
   kind: "off" | "not-installed" | "signed-out" | "magicdns" | "waiting" | "ready" | "error";
   title: string;
@@ -106,40 +101,6 @@ export function RouteNotices({ c, notices }: { c: PhoneSetupController; notices:
       ))}
     </div>
   );
-}
-
-export function pairingSurfaceCopy(
-  route: Pick<PhoneSetupController, "localFallback" | "tailscaleFallback">,
-): { title: string; subtitle: string } {
-  if (route.tailscaleFallback) {
-    return {
-      title: t("remote.pairing.tailscale.title"),
-      subtitle: t("remote.pairing.tailscale.subtitle"),
-    };
-  }
-  if (route.localFallback) {
-    return {
-      title: t("remote.pairing.wifi.title"),
-      subtitle: t("remote.pairing.wifi.subtitle"),
-    };
-  }
-  return {
-    title: t("remote.pairing.https.title"),
-    subtitle: t("remote.pairing.https.subtitle"),
-  };
-}
-
-export function deriveCompanionPanelStatus(
-  state: Pick<CompanionState, "enabled" | "routes" | "devices" | "error">,
-): CompanionPanelStatus | null {
-  if (state.error) return { label: t("remote.status.attention"), good: false };
-  if (!companionRoutesOn(state)) return { label: t("remote.status.off"), good: false };
-  const pairedCount = state.devices.length;
-  if (!pairedCount) return null;
-  return {
-    label: pairedCount === 1 ? t("remote.status.pairedOne") : t("remote.status.pairedMany", { count: pairedCount }),
-    good: true,
-  };
 }
 
 /** Opening this page is what brings a paused address back: no button. */
@@ -281,12 +242,13 @@ export function PairPhoneSteps({ c, state, ask = null, codeView }: { c: PhoneSet
   }, [start]);
   // Back from the sign-in: with it, Anywhere is chosen; cancelled, the same screen as before.
   const signingIn = useRef(false);
+  const checkingSignIn = c.phase === "verifying" && (c.accountBusy || c.account?.status === "connecting");
   useEffect(() => {
     if (step !== "sign-in") return;
     if (signedIn) { setPicked((now) => new Set([...now, "relay"])); setStep("consent"); return; }
     if (c.phase === "sign-in") signingIn.current = true;
-    else if (signingIn.current) { signingIn.current = false; setStep("consent"); }
-  }, [step, signedIn, c.phase]);
+    else if (signingIn.current && !checkingSignIn) { signingIn.current = false; setStep("consent"); }
+  }, [step, signedIn, c.phase, checkingSignIn]);
   const opened = useRef(false);
   opened.current = step !== "consent";
   const cancel = useRef(c.cancel);

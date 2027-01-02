@@ -21,6 +21,7 @@ import { rankSkills } from "../shared/skill-fit.ts";
 import { disableModelInvocationFromSkillMd, isSkillName } from "../shared/skill-md.ts";
 import { writeFileAtomic } from "./atomic.ts";
 import { DATA_DIR } from "./config.ts";
+import { currentDisabledEngines, isEngineDisabled, isSetupSourceDisabled } from "./disabled-engines.ts";
 import { directoryEntryState, entryExistsWithoutFollowing } from "./skill-storage.ts";
 import { INDEX_MAX_BYTES, INDEX_MAX_SKILLS, type SkillListing } from "./skills.ts";
 
@@ -107,6 +108,7 @@ function writeRemoved(botId: string, removed: readonly string[]): void {
  * source is only asked whether its SKILL.md is a file; it is never read. */
 export function sourceFolderGone(entry: ImportedSkillEntry): boolean {
   if (!entry.origin) return true;
+  if (isSetupSourceDisabled(entry.source, currentDisabledEngines())) return false;
   // A workspace moved to another computer (a Cloud) never had the folder it was read from: that proves nothing gone.
   try {
     if (!statSync(entry.root).isDirectory()) return false;
@@ -512,12 +514,13 @@ export interface SkillTurnEngine {
 }
 
 /** The skill folders a turn's engine loads in place: ~/.claude/skills for Claude Code with "Also use my Claude Code
- * skills" (or OMB_CLAUDE_INHERIT_USER_CONFIG); for Codex, its user and admin scopes. */
+ * skills" (or OMB_CLAUDE_INHERIT_USER_CONFIG); for Codex, its user and admin scopes; for Antigravity, the cross-tool
+ * ~/.agents/skills each bot's child links into a home of its own. */
 export function nativeSkillFolders(
   engine: SkillTurnEngine | undefined,
-  options: { claudeUserSkills: boolean; home?: string; env?: Record<string, string | undefined> },
+  options: { claudeUserSkills: boolean; codexUserSkills?: boolean; home?: string; env?: Record<string, string | undefined> },
 ): string[] {
-  if (!engine) return [];
+  if (!engine || isEngineDisabled(engine.driverKind, undefined, options.env)) return [];
   const env = { ...(options.env ?? process.env), ...engine.environment };
   const absolute = (value: string | undefined) => (value && isAbsolute(value) ? value : null);
   const home = absolute(engine.environment?.HOME) ?? options.home ?? homedir();
@@ -531,16 +534,30 @@ export function nativeSkillFolders(
       return [];
     }
   }
-  if (engine.driverKind === "codex") return codexSkillRoots(home, env.CODEX_HOME);
+  if (engine.driverKind === "antigravityAgent") return [join(home, ".agents", "skills")];
+  if (engine.driverKind === "codex") {
+    if (options.codexUserSkills === false) return codexAdminSkillRoots();
+    return codexSkillRoots(home, env.CODEX_HOME);
+  }
   return [];
 }
 
-/** The folders codex-cli (0.163.0–0.167.0) loads user and admin skills from, in its own order: $CODEX_HOME/skills (a
- * ChatGPT-plan instance links the person's into its own home), ~/.agents/skills and /etc/codex/skills. It also reads
+/** Personal Codex skill folders: $CODEX_HOME/skills (a ChatGPT-plan instance links the person's into its own home) and
+ * ~/.agents/skills. */
+export function codexPersonalSkillRoots(home: string, codexHome: string | undefined): string[] {
+  const own = codexHome && isAbsolute(codexHome) ? codexHome : join(home, ".codex");
+  return [join(own, "skills"), join(home, ".agents", "skills")];
+}
+
+/** Machine-level Codex skills an administrator installs for every user. */
+export function codexAdminSkillRoots(): string[] {
+  return process.platform === "win32" ? [] : ["/etc/codex/skills"];
+}
+
+/** The folders codex-cli (0.163.0–0.167.0) loads user and admin skills from, in its own order. It also reads
  * `.agents/skills` from the turn's folder up to the repository root, where OpenMausBot links a bot's granted skills. */
 export function codexSkillRoots(home: string, codexHome: string | undefined): string[] {
-  const own = codexHome && isAbsolute(codexHome) ? codexHome : join(home, ".codex");
-  return [join(own, "skills"), join(home, ".agents", "skills"), ...(process.platform === "win32" ? [] : ["/etc/codex/skills"])];
+  return [...codexPersonalSkillRoots(home, codexHome), ...codexAdminSkillRoots()];
 }
 
 /** One source's part of a turn's skills index, with a budget of its own so one source never pushes another out. `more`

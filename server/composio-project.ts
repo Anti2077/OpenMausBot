@@ -11,6 +11,7 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 
+import { SIGN_IN_SCHEMES } from "../shared/connector-accounts.ts";
 import { AUTH_CONFIG_ID } from "../shared/connector-availability.ts";
 import { writeFileAtomic } from "./atomic.ts";
 import { DATA_DIR } from "./config.ts";
@@ -161,6 +162,7 @@ async function readListing(apiKey: string): Promise<AuthConfigListing> {
     if (cursor) params.set("cursor", cursor);
     const res = await fetch(`${apiBase()}/auth_configs?${params}`, {
       headers: projectHeaders(apiKey),
+      redirect: "error",
       signal: AbortSignal.timeout(15_000),
     });
     if (!res.ok) throw new Error(await responseError(res, `HTTP ${res.status}`));
@@ -257,6 +259,7 @@ export async function turnOnToolRouter(apiKey: string, toolkit: string, choice: 
     method: "PATCH",
     headers: projectHeaders(apiKey, true),
     body: JSON.stringify({ type: choice.type, is_enabled_for_tool_router: true }),
+    redirect: "error",
     signal: AbortSignal.timeout(15_000),
   });
   if (!res.ok) throw inputError(toolRouterOffReason(toolkit, choice.id, await responseError(res, `HTTP ${res.status}`)), 409);
@@ -303,6 +306,7 @@ export function refusedAuthConfigReason(toolkit: string, said: string): string {
 async function checkAuthConfigPick(apiKey: string, toolkit: string, id: string): Promise<void> {
   const res = await fetch(`${apiBase()}/auth_configs/${encodeURIComponent(id)}`, {
     headers: projectHeaders(apiKey),
+    redirect: "error",
     signal: AbortSignal.timeout(15_000),
   });
   if (res.status === 400 || res.status === 404) {
@@ -338,6 +342,8 @@ const connectedAccountResponseSchema = z.object({
   updated_at: z.string().optional(),
   toolkit: z.object({ slug: z.string().optional() }).optional(),
   auth_config: z.object({ id: z.string().optional(), is_composio_managed: z.boolean().optional() }).nullable().optional(),
+  // Security: `state` holds the account's credentials as well. Only its name in the app is ever taken from it.
+  state: z.object({ authScheme: z.enum(SIGN_IN_SCHEMES), val: z.object({ displayName: z.string() }) }).optional().catch(undefined),
 });
 export type ConnectedAccountResponse = z.infer<typeof connectedAccountResponseSchema>;
 
@@ -374,6 +380,7 @@ export async function listConnectedAccounts(
     if (cursor) params.set("cursor", cursor);
     const response = await fetch(`${apiBase()}/connected_accounts?${params}`, {
       headers: projectHeaders(apiKey),
+      redirect: "error",
       signal: AbortSignal.timeout(15_000),
     });
     if (!response.ok) throw new Error(await responseError(response, `Composio accounts: HTTP ${response.status}`));
@@ -389,10 +396,11 @@ export async function listConnectedAccounts(
   throw new Error("Composio account inventory exceeded the pagination safety limit");
 }
 
-export async function deleteConnectedAccount(apiKey: string, id: string) {
+/** `revoke`: the provider also takes back what the person allowed. */
+export async function deleteConnectedAccount(apiKey: string, id: string, revoke: boolean) {
   const removed = await fetch(
-    `${apiBase()}/connected_accounts/${encodeURIComponent(id)}?revoke_on_delete=true`,
-    { method: "DELETE", headers: projectHeaders(apiKey), signal: AbortSignal.timeout(30_000) },
+    `${apiBase()}/connected_accounts/${encodeURIComponent(id)}${revoke ? "?revoke_on_delete=true" : ""}`,
+    { method: "DELETE", headers: projectHeaders(apiKey), redirect: "error", signal: AbortSignal.timeout(30_000) },
   );
   if (!removed.ok) throw new Error(await responseError(removed, `Composio disconnect: HTTP ${removed.status}`));
 }
@@ -403,6 +411,6 @@ export async function removeUserConnections(apiKey: string, userId: string): Pro
   // Security: only an account Composio names as this user's is deleted.
   if (accounts.some((account) => account.user_id !== userId)) throw new Error("Composio listed a connected account without naming this user as its owner");
   let removed = 0;
-  for (const { id } of accounts) if (id) { await deleteConnectedAccount(apiKey, id); removed += 1; }
+  for (const { id } of accounts) if (id) { await deleteConnectedAccount(apiKey, id, true); removed += 1; }
   return removed;
 }

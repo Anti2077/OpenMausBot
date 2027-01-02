@@ -13,11 +13,17 @@ on:
       - deploy/**
       - server/**
       - src/**
+      - shared/escape-attribute.ts
       - enterprise/**
+      - scripts/bundle-ascii.mjs
       - scripts/bundle-server.mjs
       - package.json
       - pnpm-lock.yaml
       - .github/workflows/docker.yml
+      # .dockerignore keeps these out of the image.
+      - "!**/*.test.ts"
+      - "!**/*.test.tsx"
+      - "!**/*.test.mjs"
   pull_request:
     # The bots' sandbox and what runs in it get the real box (the smoke below) before they merge, not after.
     paths:
@@ -31,9 +37,19 @@ on:
       - shared/bot-sandbox.ts
       - connector/profiles/**
       - .github/workflows/docker.yml
+      - "!**/*.test.ts"
+      - "!**/*.test.tsx"
+      - "!**/*.test.mjs"
 
 permissions:
   contents: read
+
+# A new pull request push supersedes that pull request's older run. Main's pushes keep one run going and one waiting, so
+# a burst of merges builds and publishes the newest commit instead of each in turn; the running one always finishes,
+# since cancelling it could stop a publish halfway. Each tag and each manual run has a group of its own.
+concurrency:
+  group: docker-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && github.ref || format('{0}-{1}', github.event_name, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-and-smoke:
@@ -126,14 +142,29 @@ jobs:
           docker rm -f omb >/dev/null
           docker tag openmausbot:ci ghcr.io/milind-soni/openmausbot:latest
           printf 'DOMAIN=localhost\nENGINES=\n' > deploy/.env
-          docker compose -f deploy/docker-compose.yml up -d --no-build
+          # Hosted runners can reserve 443 for their outbound proxy. Keep the public origin and the container ports unchanged.
+          cat > "$RUNNER_TEMP/smoke-ports.yaml" <<'EOF'
+          services:
+            caddy:
+              ports: !override
+                - "127.0.0.1::80"
+                - "127.0.0.1::443"
+          EOF
+          compose() { docker compose -f deploy/docker-compose.yml -f "$RUNNER_TEMP/smoke-ports.yaml" "$@"; }
+          compose up -d --no-build
+          smoke_curl() {
+            local http https
+            http=$(compose port caddy 80)
+            https=$(compose port caddy 443)
+            curl --connect-to "localhost:80:$http" --connect-to "localhost:443:$https" "$@"
+          }
           for i in $(seq 1 45); do
-            curl -sk -o /dev/null --max-time 2 https://localhost/.well-known/openmausbot/environment && break
+            smoke_curl -fsk -o /dev/null --max-time 2 https://localhost/.well-known/openmausbot/environment && break
             sleep 2
             if [ "$i" = "45" ]; then docker compose -f deploy/docker-compose.yml logs; echo "caddy never answered"; exit 1; fi
           done
-          code() { curl -sk -o /dev/null -w '%{http_code}' --max-time 5 "$@"; }
-          body() { curl -sk --max-time 10 "$@"; }
+          code() { smoke_curl -sk -o /dev/null -w '%{http_code}' --max-time 5 "$@"; }
+          body() { smoke_curl -sk --max-time 10 "$@"; }
           H=https://localhost
           grep -q '"environmentId"' <<<"$(body $H/.well-known/openmausbot/environment)"   # descriptor is public
           grep -q '^{"app":"openmausbot"}$' <<<"$(body $H/api/health)"             # the probe is public, and says only the app name
@@ -146,7 +177,7 @@ jobs:
           pcode=$(grep -o 'code=[A-Z2-9-]*' <<<"$pairing" | head -1 | cut -d= -f2)
           test -n "$pcode"
           jar=$(mktemp)
-          paired=$(curl -sk --max-time 10 -c "$jar" -D - -X POST $H/api/auth/pair -H 'content-type: application/json' -d "{\"code\":\"$pcode\",\"cookie\":true}")
+          paired=$(smoke_curl -sk --max-time 10 -c "$jar" -D - -X POST $H/api/auth/pair -H 'content-type: application/json' -d "{\"code\":\"$pcode\",\"cookie\":true}")
           grep -qi 'set-cookie: omb_session_' <<<"$paired"                        # cookie session
           grep -qi 'Secure' <<<"$paired"                                          # over TLS the cookie is Secure
           grep -qi 'HttpOnly' <<<"$paired"
@@ -159,14 +190,14 @@ jobs:
           grep -q error <<<"$(body -X POST $H/hooks/wh_nope)"                      # hook path reaches the receiver without a session
           # The event stream never ends, so curl's own --max-time exit (28) is expected;
           # the proof is that bytes arrived within the window (a buffering proxy sends none).
-          sse=$( (curl -sk -b "$jar" -N --max-time 4 $H/api/events || true) | head -c 64 )
+          sse=$( (smoke_curl -sk -b "$jar" -N --max-time 4 $H/api/events || true) | head -c 64 )
           test -n "$sse"                                                           # SSE streams, not buffered
           grep -q '"baseUrl":"https://localhost"' <<<"$(body -b "$jar" $H/api/webhooks)"   # OMB_WEBHOOK_PUBLIC_URL is advertised
           test "$(code $H/api/bots)" = 403                                        # and without the cookie it is still closed
           # Caddy has its own container and reaches the server over a Unix socket, so HTTPS comes back by itself
           # whenever the server does. When Caddy shared the server's network, each of these left it in the old,
           # dead network: 443 refused while both containers said healthy.
-          C="docker compose -f deploy/docker-compose.yml"
+          C=compose
           back() { # $1: what happened; HTTPS through Caddy answers again within two minutes, and is still remote
             for i in $(seq 1 60); do
               if grep -q '^{"app":"openmausbot"}$' <<<"$(body $H/api/health || true)" && [ "$(code $H/api/bots)" = 403 ]; then echo "HTTPS back after: $1"; return 0; fi
@@ -560,6 +591,51 @@ jobs:
           healthy own2 18081
           docker rm -f own2 >/dev/null
           docker volume rm omb-own-ci >/dev/null
+      - name: Cloud home behind a hosting proxy that rewrites Host answers through it, and refuses a wrong name from inside
+        # OMB_CLOUD_EDGE_HOST_REWRITTEN=1 with the proxy's private range trusted, as the hosting side sends it. The proxy
+        # runs on the runner, so it reaches the home from the Docker bridge; a bot's process is inside, as maus.
+        run: |
+          set -euo pipefail
+          secret=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n')
+          host=home.rewritten.invalid
+          contract=(-e OMB_CLOUD_ROLE=home -e OMB_CLOUD_MACHINE_ID=7d1e2f3a-4b5c-4d6e-8f70-8192a3b4c5d6 -e OMB_CLOUD_ADMIN_URL=https://cloud.example.test
+            -e "OMB_PUBLIC_URL=https://$host" -e "OMB_CLOUD_BOOTSTRAP_SECRET=$secret" -e OMB_COMPOSIO_BROKER_URL=http://127.0.0.1:9
+            -e OMB_CLOUD_TRUSTED_PROXIES=private_ranges -e OMB_CLOUD_CLIENT_IP_HEADER=CF-Connecting-IP)
+          run_home() { # name port [docker run options...]
+            local name=$1 port=$2; shift 2
+            docker run -d --name "$name" --init --stop-timeout 30 -p "127.0.0.1:$port:8080" "${contract[@]}" "$@" omb-cloud-home:ci >/dev/null
+            for i in $(seq 1 45); do curl -sf --max-time 2 "http://127.0.0.1:$port/api/health" | grep -q openmausbot && return 0; sleep 2; done
+            docker logs "$name" 2>&1 | tail -20; echo "$name never became healthy"; return 1
+          }
+          code() { curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$@"; }
+          run_home rewritten 18086 -e OMB_CLOUD_EDGE_HOST_REWRITTEN=1
+          OMB_EDGE_SECRET="$secret" node scripts/testing/edge-host-check.mjs 127.0.0.1:18086 "$host"
+          grep -qF "from 198.51.100.7" <<<"$(docker logs rewritten 2>&1)"
+          test "$(code -H 'Host: 10.1.2.3:8080' http://127.0.0.1:18086/)" = 403   # from the proxy's address, but naming no client
+          ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' rewritten)
+          inside() { docker exec -u maus rewritten curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$@"; }
+          for at in 127.0.0.1 127.0.0.2 "$ip"; do
+            test "$(inside -H "Host: $host" "http://$at:8080/")" = 200   # reachable, so the refusals below mean something
+            test "$(inside -H 'Host: elsewhere.example.test' "http://$at:8080/")" = 403
+            test "$(inside -H 'Host: elsewhere.example.test' -H 'CF-Connecting-IP: 203.0.113.50' "http://$at:8080/")" = 403
+            test "$(inside --interface "$ip" -H 'Host: elsewhere.example.test' -H 'CF-Connecting-IP: 203.0.113.50' "http://$at:8080/")" = 403
+          done
+          # An address the machine got after its start (a machine resumed elsewhere).
+          docker network create omb-late-ci >/dev/null
+          docker network connect omb-late-ci rewritten
+          late=$(docker inspect -f '{{(index .NetworkSettings.Networks "omb-late-ci").IPAddress}}' rewritten)
+          test -n "$late" && test "$late" != "$ip"
+          for at in 127.0.0.1 "$late"; do
+            test "$(inside --interface "$late" -H "Host: $host" "http://$at:8080/")" = 200
+            test "$(inside --interface "$late" -H 'Host: elsewhere.example.test' -H 'CF-Connecting-IP: 203.0.113.50' "http://$at:8080/")" = 403
+          done
+          docker rm -f rewritten >/dev/null
+          docker network rm omb-late-ci >/dev/null
+          # Unset, the same proxy gets no page and a healthy health check, as before.
+          run_home plain 18087
+          test "$(code -H 'Host: 10.1.2.3:8080' -H 'CF-Connecting-IP: 203.0.113.50' http://127.0.0.1:18087/)" = 403
+          test "$(code -H "Host: $host" -H 'CF-Connecting-IP: 203.0.113.50' http://127.0.0.1:18087/)" = 200
+          docker rm -f plain >/dev/null
       - name: Prove each image ships its files once, no build cache, and a Caddy without capabilities
         # A pull downloads every layer, so a file written twice or a cache left
         # in a layer costs every machine that pulls the image. The Cloud home's

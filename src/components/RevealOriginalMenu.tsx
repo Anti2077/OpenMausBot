@@ -8,6 +8,7 @@ import { Copy, FolderOpen } from "lucide-react";
 import { t } from "@/lib/i18n";
 import { cn } from "@/lib/cn";
 import { useCopyFeedback } from "@/lib/copy-text";
+import { openFolderBridge, openHostFolder } from "@/lib/open-host-folder";
 import { MENU_ITEM, MENU_NOTE, MENU_SEPARATOR, MENU_SHEET } from "./menu-recipe";
 
 const REVEALABLE_PATH = /^(?:\/(?!\/)|[a-zA-Z]:[\\/])/;
@@ -27,17 +28,7 @@ type OpenFolder = NonNullable<NonNullable<Window["ogb"]>["openFolder"]>;
 
 /** Opens a linked folder in Finder or Explorer on the desktop app that holds it; false lets the caller fall back. */
 export async function openLinkedFolder(folderPath: string, open: OpenFolder | undefined = openFolderBridge()): Promise<boolean> {
-  if (!open || !REVEALABLE_PATH.test(folderPath)) return false;
-  try {
-    return await open(folderPath) === "opened";
-  } catch {
-    return false;
-  }
-}
-
-function openFolderBridge(): OpenFolder | undefined {
-  const ogb = typeof window === "undefined" ? undefined : window.ogb;
-  return ogb?.remoteClient?.active ? undefined : ogb?.openFolder;
+  return (await openHostFolder(folderPath, open)) === "opened";
 }
 
 export function canRevealOriginal(source: string | undefined, reveal: Reveal | undefined = revealBridge()): source is string {
@@ -97,10 +88,11 @@ export function useRevealOriginalMenu() {
   }, [at]);
   const reveal = revealBridge();
   const label = revealOriginalLabel(typeof window === "undefined" ? undefined : window.ogb?.platform);
-  const show = async (source: string) => {
+  const show = async (source: string, opening: number) => {
     const problem = reveal ? await revealOriginal(source, reveal) : t("attach.revealFailed");
+    if (opening !== openings.current) return;
     if (!problem && menuRef.current?.contains(document.activeElement)) return closeAndRestoreFocus();
-    setAt((current) => current?.source !== source ? current : problem ? { ...current, problem } : null);
+    setAt((current) => current?.opening !== opening ? current : problem ? { ...current, problem } : null);
   };
   return {
     /** Spread onto the element that holds one attachment. */
@@ -119,7 +111,7 @@ export function useRevealOriginalMenu() {
         onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closeAndRestoreFocus(); } }}>
         <div className={cn(MENU_NOTE, "shrink-0")}><p dir="ltr" title={at.source} className={PATH_CLASS}>{at.source}</p></div>
         <div role="separator" className={MENU_SEPARATOR} />
-        <button type="button" onClick={() => void show(at.source)} title={at.source} className={ITEM_CLASS}>
+        <button type="button" onClick={() => void show(at.source, at.opening)} title={at.source} className={ITEM_CLASS}>
           <FolderOpen size={16} />{label}
         </button>
         <CopyPathButton key={at.opening} path={at.source} />

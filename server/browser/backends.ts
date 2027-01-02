@@ -4,14 +4,16 @@ import { CdpBrowser, type BrowserOptions } from "./cdp/browser.ts";
 import { loopbackPage, openOwnPage } from "./chrome/calibrate.ts";
 import type { Identity } from "./cdp/identity.ts";
 import { webSocketTransport } from "./cdp/transport.ts";
+import type { BrowserGpuMode } from "./config.ts";
 import { fitPage, pageLimit, type BrowserMode, type HostKind, type ScreenSpec } from "./chrome/flags.ts";
+import { resolveChromeGpu, type LinuxGpuDevices } from "./chrome/gpu.ts";
 import { ChromeLaunchError, launchChrome, type ChromeProcess, type LaunchOptions } from "./chrome/launch.ts";
 import { clearSingleton, staleSingletonLock, type ProcessRegistry } from "./chrome/processes.ts";
 import { languageList } from "./chrome/wrapper.ts";
 import type { DesktopDisplay } from "./desktop/displays.ts";
-import { downgradeRefusal, ensureProfile, forgetOpenTabs, markCleanExit, profileDir, profileHash, recordOpenedBy, versionOf, workspaceId } from "./chrome/profile.ts";
+import { downgradeRefusal, ensureProfile, forgetOpenTabs, markCleanExit, profileDir, profileHash, readProfileRecord, recordOpenedBy, versionOf, workspaceId } from "./chrome/profile.ts";
 
-export type BackendKind = "local" | "my-chrome" | "cdp-url" | "pane";
+export type BackendKind = "local" | "my-chrome" | "cdp-url" | "pane" | "extension";
 
 export interface BackendCaps {
   persistentProfile: boolean;
@@ -79,7 +81,8 @@ export interface LocalBackendOptions {
   dataDir: string;
   host: HostKind;
   platform?: NodeJS.Platform;
-  binary(): Promise<ResolvedBinary>;
+  /** `key`: the profile it is for, as Brave and Chrome never open each other's. */
+  binary(profileVersion: string | null | undefined, key: string): Promise<ResolvedBinary>;
   screen(): Promise<ScreenSpec>;
   /** The person's language, for --lang and the Accept-Language a page sees. */
   locale?: () => string | null;
@@ -99,6 +102,10 @@ export interface LocalBackendOptions {
   display?: (key: string) => Promise<DesktopDisplay | null>;
   /** Chrome could not start on its display, so it was started headless instead; `reason` is what Chrome said. */
   displayFailed?: (reason: string) => void;
+  /** Hardware GPU acceleration preference on Linux; off when omitted. */
+  gpu?: () => BrowserGpuMode;
+  /** Detects accessible Linux GPU devices; tests pass a fake. */
+  detectGpu?: () => LinuxGpuDevices;
 }
 
 /** Chrome did not start on its private display. */
@@ -119,6 +126,7 @@ export class LocalBackend implements Backend {
   readonly kind = "local" as const;
   readonly caps = LOCAL_CAPS;
   readonly #options: LocalBackendOptions;
+  #lastGpuWarning: string | null = null;
 
   constructor(options: LocalBackendOptions) {
     this.#options = options;
@@ -145,7 +153,8 @@ export class LocalBackend implements Backend {
 
   async #open(request: OpenRequest, platform: NodeJS.Platform, onDisplay: boolean): Promise<OpenedBrowser> {
     const options = this.#options;
-    const binary = await options.binary();
+    const profileVersion = platform === "darwin" ? readProfileRecord(profileDir(options.dataDir, request.key))?.chromeVersion : undefined;
+    const binary = await options.binary(profileVersion, request.key);
     const { dir, record, created } = ensureProfile(options.dataDir, request.key, { acceptLanguages: options.acceptLanguages?.() ?? "en-US,en" });
     const binaryVersion = versionOf(binary.identity.product);
     const refusal = downgradeRefusal(record, binaryVersion);
@@ -161,6 +170,13 @@ export class LocalBackend implements Backend {
     const screen = headless ? await options.screen() : null;
     const limit = screen ? pageLimit(screen, platform) : null;
     const viewport = fitPage(request.viewport, limit);
+    const gpu = resolveChromeGpu(options.gpu?.() ?? "off", platform, options.detectGpu);
+    if (gpu.warning && gpu.warning !== this.#lastGpuWarning) {
+      this.#lastGpuWarning = gpu.warning;
+      options.log?.(gpu.warning);
+    } else if (!gpu.warning) {
+      this.#lastGpuWarning = null;
+    }
     const chrome: ChromeProcess = await (options.launch ?? launchChrome)({
       executablePath: binary.path,
       userDataDir: dir,
@@ -172,6 +188,7 @@ export class LocalBackend implements Backend {
       locale,
       egressPort,
       sandbox: options.sandbox ?? true,
+      gpu: gpu.backend,
       startUrl: request.fresh || created ? "about:blank" : null,
       viewport,
       timezone: options.timezone?.() ?? null,
@@ -246,6 +263,21 @@ async function takeFirstNavigation(browser: CdpBrowser): Promise<void> {
 }
 
 const CONNECTED_CAPS: BackendCaps = { persistentProfile: true, window: false, egressGate: false, identityOverride: false, ownsAllTabs: false, downloads: "none", uploads: "inject", botPasskeys: false };
+
+/** The person's own Chrome through MausBot: no egress gate, only the tabs it was given, uploads as bytes (25 MiB per op),
+ * no downloads. */
+export const EXTENSION_CAPS: BackendCaps = { ...CONNECTED_CAPS };
+
+/** `personControl` over the grants of a browser link: the extension reports takeovers, and only it holds or releases a tab. */
+export function grantControl(grants: () => ReadonlyArray<{ grant: string; heldByPerson: boolean }>): NonNullable<OpenedBrowser["personControl"]> {
+  const held = (grant: string) => grants().some((candidate) => candidate.grant === grant && candidate.heldByPerson);
+  return {
+    hold: () => undefined,
+    owner: (grant) => (grants().some((candidate) => candidate.grant === grant) ? (held(grant) ? "person" : "bot") : null),
+    held,
+    holding: () => grants().some((candidate) => candidate.heldByPerson),
+  };
+}
 
 /**
  * A browser OpenMausBot reaches over a DevTools WebSocket: the person's own Chrome (My Chrome), or a cloud browser the

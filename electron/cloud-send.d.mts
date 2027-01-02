@@ -1,4 +1,6 @@
 import type { PlanRow, SendKind } from "./cloud-send-parts.mjs";
+import type { CloudCopyBridge, CloudCopyView } from "../shared/cloud-copy.ts";
+export type { CloudCopyBridge, CloudCopyDone, CloudCopyPreview, CloudCopyState, CloudCopyView } from "../shared/cloud-copy.ts";
 
 export type CloudSendPlace = "none" | "asleep" | "unreachable" | "outdated" | "signed-out" | "local-unavailable" | "ready";
 
@@ -27,7 +29,7 @@ export interface CloudSendResult {
   conversationSettings?: number;
   /** model: kept My Cloud's engine; settings: a setting My Cloud refused; narrowed: a login kept to bots My Cloud lacks; memory: notes not copied;
    * held: a key a trial's Cloud keeps unused while its Claude credit lasts. */
-  notes: Array<{ kind: "model" | "settings" | "narrowed" | "memory" | "held"; bot?: string; login?: string; connection?: string }>;
+  notes: Array<{ kind: "model" | "settings" | "narrowed" | "memory" | "held" | "sign-in" | "theirs"; bot?: string; login?: string; connection?: string; item?: string }>;
 }
 /** `error`: the send failed as a whole (nothing after that point went), in words for the person. */
 export interface CloudSendOutcome { at: number; reason: string; result: CloudSendResult; error?: string }
@@ -92,6 +94,8 @@ export interface CloudSendNotice {
   teamMove?: import("./team-move.mjs").TeamMoveView;
   /** On this computer's page: some of its bots on their way to My Cloud. */
   botMove?: BotMoveView;
+  /** On this computer's page: the copy of its bots to My Cloud, while it has something to say. */
+  copy?: CloudCopyView;
 }
 export type CloudSendTold = { at: number; reason: string; failed: number; seen: boolean; sent: CloudSendCounts; final?: boolean } & CloudSendFailure;
 export interface CloudSendArrived extends CloudSendCounts { chats: { conversations: number; messages: number } }
@@ -100,7 +104,7 @@ export interface CloudSendCounts {
   chats: { conversations: number; messages: number } | null;
 }
 
-export interface CloudSendPageBridge {
+export interface CloudSendPageBridge extends CloudCopyBridge {
   notice(): Promise<CloudSendNotice>;
   dismiss(signature: string): Promise<CloudSendNotice>;
   /** The move's Try again, after a day of failing; absent from an older desktop. */
@@ -125,14 +129,20 @@ export interface CloudSendPageBridge {
   /** The bots of this computer's a person can choose to move, asked on either page. */
   botChoices?(): Promise<{ bots: Array<{ id: string; name: string }> }>;
   /** Moves these bots to My Cloud; the others stay here and go on working. `options`: what the move step chose to lend,
-   * the working folders (on unless false) and commands (main asks its own dialog first). */
-  moveBots?(ids: string[], options?: { folder?: boolean; commands?: boolean }): Promise<BotMoveState>;
+   * the working folders (on unless false) and commands (main asks its own dialog first). `code`: the step said that the
+   * code in their folders goes along; without it that stays. */
+  moveBots?(ids: string[], options?: { folder?: boolean; commands?: boolean; code?: boolean }): Promise<BotMoveState>;
   /** On this computer's page: what moving these bots changes for them, before the person presses Move; null when it
    * can't be read. */
   moveChanges?(ids: string[]): Promise<{ facts: import("../shared/move-changes.ts").MoveFacts; lending: Omit<import("../shared/move-changes.ts").MoveLending, "together"> } | null>;
+  /** Whether the code in their working folders goes along: how many of them it does for, and the lines that say so. It can
+   * take a while; null when it can't be read. */
+  /** `said`: the lines of what goes, as a yes to them carries them. */
+  moveCode?(ids: string[]): Promise<{ goes: number; lines: string[]; said?: string[] } | null>;
   /** Moves everything to My Cloud: this computer's one-time move. */
   moveEverything?(): Promise<BotMoveState>;
-  botMoveRetry?(): Promise<BotMoveView | null>;
+  /** `botId`: the move that bot is in; without it the one the line shows. */
+  botMoveRetry?(botId?: string): Promise<BotMoveView | null>;
   /** Shows My Cloud in this window. */
   openMyCloud?(): Promise<void>;
   /** The switch "Keep this computer's bots on this computer"; absent from an older desktop. */
@@ -144,7 +154,9 @@ export interface CloudSendPageBridge {
 /** Some of this computer's bots moving to My Cloud (bot-move-main.mjs). `bot`: the first of them, `bots`: how many go. */
 export interface BotMoveView { bot: { id: string; name: string }; team: { id: string; name: string }; phase: "moving" | "failed" | "done"; bots?: number;
   /** Letting the Clouds run commands here, asked for with this move, failed: why, in main's words. */
-  commandsError?: string }
+  commandsError?: string;
+  /** It stopped because the code that was to go along can't: why, in main's words. */
+  codeError?: string }
 export interface BotMoveState { available: boolean; moving: string[] }
 
 /** The switch "Keep this computer's bots on this computer" (one-home-main.mjs). `shown`: this person has a Cloud of their
@@ -171,7 +183,7 @@ export class CloudSendError extends Error {
 export function namedRefusal(answer: { status: number; body: any }): { message: string; errorKey: string; errorParams: Record<string, string | number> } | null;
 export function unanswered(error: unknown): boolean;
 
-export function botPatch(bot: Record<string, unknown>, parts: string[], cloudBots: ReadonlySet<string>): Record<string, unknown>;
+export function botPatch(bot: Record<string, unknown>, parts: string[], keepsSelection?: boolean): Record<string, unknown>;
 export function parseSendState(value: unknown): { v: 1; clouds: Record<string, any> };
 export function sendNotice(snapshot: CloudSendSnapshot): CloudSendNotice;
 
@@ -200,7 +212,10 @@ export interface CloudMoveCheck {
   chats: Array<{ threadId: string; missing: number; unstamped: number; path: "equal" | "inside" | "broken" }>;
   attachments: string[];
   /** Credentials by id, compared by fingerprint only. */
-  secrets: { equal: string[]; differs: string[]; missing: string[] };
+  /** `theirs`: in a copy's check, the keys and apps that differ on My Cloud and are left as they are there. */
+  secrets: { equal: string[]; differs: string[]; missing: string[]; theirs?: string[] };
+  /** Each automation of this computer's, by key and name: whether it is on here, and on My Cloud (null: not there). */
+  automations: Array<{ key: string; name: string; on: boolean; there: boolean | null }>;
 }
 
 export function createCloudSend(deps: {
@@ -210,8 +225,8 @@ export function createCloudSend(deps: {
     origin(): string | null;
     asleep(): boolean;
     read(route: string): Promise<Response>;
-    /** `move`: the move's session, which counts as someone using My Cloud. */
-    open(options?: { move?: boolean }): Promise<CloudSendSession>;
+    /** `move`: the move's session, which counts as someone using My Cloud; `copy`: the copy's, which does too. */
+    open(options?: { move?: boolean; copy?: boolean }): Promise<CloudSendSession>;
   };
   handoff(what: { kind: string; [key: string]: unknown }): Promise<any>;
   /** Bring newer chats' copy, for a Cloud too old to take chats by row. */
@@ -235,13 +250,17 @@ export function createCloudSend(deps: {
   compare(): Promise<CloudSendSnapshot>;
   /** `reason: "move"`: everything this computer has, apps and keys first; `final`: the pass after this computer stopped,
    * which carries the sign-ins that refresh themselves and lets go of this computer's copies. `files: false`: the bots'
-   * files stay where they are. */
+   * files stay where they are. `reason: "copy"`: what a move's first pass carries and the app events, with nothing
+   * changed on this computer: no sign-in that refreshes itself is sent or let go of, and no app event stops here. */
   send(options?: { keys?: string[] | null; force?: string[]; reason?: string; final?: boolean; files?: boolean }): Promise<CloudSendOutcome>;
   /** `scope`: only the bots a move of some of them carries. `stopped`: the person stopped the move, so a check waiting for My Cloud ends now. */
-  check(options?: { scope?: string; stopped?(): boolean }): Promise<CloudMoveCheck>;
-  /** Each automation a move carried ("routine:<id>", "call:<id>", "webhook:<id>", "app-event:<id>") and whether it was
+  check(options?: { scope?: string; stopped?(): boolean; copy?: boolean }): Promise<CloudMoveCheck>;
+  /** Each automation a move carried ("routine:<id>", "call:<id>", "webhook:<id>", "app-event:<id>", "app-watch:<bot>") and whether it was
    * on here when it went. */
   switches(): Record<string, boolean>;
+  /** The same, and for each bot sent there what it began to watch there: what may come home. */
+  bringsHome(): Record<string, boolean>;
+  forCopy(origin?: string | null): { off: Record<string, "you" | "removed">; sent: string[]; chats: Record<string, unknown>; moved: number };
   setItem(key: string, on: boolean): CloudSendSnapshot;
   dismiss(signature: string): CloudSendSnapshot;
   waiting(): { bots: number; total: number } | null;

@@ -82,6 +82,17 @@ describe("Settings → Import & export: MausBot MCP", () => {
     expect(calls[0]).toBe(`GET /api/setup-import/grok/connector?after=${Number.MAX_SAFE_INTEGER}`);
   });
 
+  it("asks once for the person, then keeps asking in the background", async () => {
+    vi.useFakeTimers();
+    try {
+      await act(async () => root.render(createElement(SettingsLook.Provider, { value: true }, createElement(GrokConnectorPart))));
+      await act(async () => { await vi.advanceTimersByTimeAsync(6_000); });
+      expect(f.api.mock.calls.map(([, init]) => (init as { background?: boolean }).background ?? false)).toEqual([false, true, true]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("lists the last tasks handed off by title and state, and a click opens that chat", async () => {
     await render();
     const rows = [...host.querySelectorAll<HTMLButtonElement>("[data-grok-handoff]")];
@@ -142,6 +153,24 @@ describe("Settings → Import & export: MausBot MCP", () => {
     expect(calls.at(-1)).toBe("POST /api/setup-import/grok/connector");
     expect(host.querySelector<HTMLInputElement>('input[aria-label="Your MCP link"]')!.value).toBe(LINK);
     expect(host.querySelector("[data-settings-inert]")).toBeNull();
+  });
+
+  it.each([
+    ["inside the app", () => vi.stubGlobal("ogb", { remoteClient: { active: true } })],
+    ["in a browser", () => vi.stubGlobal("ogb", undefined)],
+  ])("on a self-hosted server %s when the server allows the web MCP link, creates and turns off the link", async (_where, place) => {
+    place();
+    f.state = { ...f.state, config: { mcpLink: true } };
+    await render();
+    await act(async () => button("Get the link")!.click());
+    await tick();
+    expect(calls.at(-1)).toBe("POST /api/setup-import/grok/connector");
+    expect(host.querySelector<HTMLInputElement>('input[aria-label="Your MCP link"]')!.value).toBe(LINK);
+    expect(host.querySelector("[data-settings-inert]")).toBeNull();
+    await act(async () => button("Turn off")!.click());
+    await tick();
+    expect(calls.at(-1)).toBe("DELETE /api/setup-import/grok/connector");
+    expect(host.querySelector('input[aria-label="Your MCP link"]')).toBeNull();
   });
 
   it.each([

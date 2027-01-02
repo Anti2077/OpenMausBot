@@ -1,6 +1,6 @@
 // /setup coaching rewrites only this turn's text and adds a prompt block; it grants no authority (the services still check the caller).
 
-const SETUP_COMMAND = /^\/setup(?:\s+|$)([\s\S]*)$/i;
+import { SETUP_COMMAND } from "../shared/turn-command.ts";
 
 export function parseSetupCommand(text: string): { request: string } | null {
   const match = text.trim().match(SETUP_COMMAND);
@@ -33,7 +33,7 @@ function folderClause(cwd: string | undefined): string {
 export type SetupConnectedApps =
   | { state: "available" }
   | { state: "off"; noTools: boolean }
-  | { state: "not-configured"; host: "server" | "desktop" | "cloud" }
+  | { state: "not-configured"; host: "server" | "desktop" | "cloud"; retrying?: true }
   | { state: "unsupported" };
 
 export function connectedAppsForSetup(input: {
@@ -43,11 +43,13 @@ export function connectedAppsForSetup(input: {
   enabled: boolean;
   grants: Record<string, unknown> | undefined;
   host: "server" | "desktop" | "cloud";
+  /** The desktop app is still trying to reach the connected-apps service by itself. */
+  retrying?: boolean;
 }): SetupConnectedApps {
   const noTools = input.grants !== undefined && Object.keys(input.grants).length === 0;
   if (input.mounted && !noTools) return { state: "available" };
   if (!input.engine) return { state: "unsupported" };
-  if (!input.configured) return { state: "not-configured", host: input.host };
+  if (!input.configured) return { state: "not-configured", host: input.host, ...(input.retrying ? { retrying: true } : {}) };
   if (!input.enabled || noTools) return { state: "off", noTools };
   return { state: "not-configured", host: input.host };
 }
@@ -65,6 +67,7 @@ function connectedAppsClause(apps: SetupConnectedApps): string {
         : ` Connected apps are switched off for you, ${NO_APP} ask the user to turn on Connected apps in your settings under Access, then tell you to go on; you can start the connection after that.`;
     case "not-configured":
       if (apps.host === "cloud") return ` Connected apps come with their MausBot Cloud plan but are not answering right now, ${NO_APP} say so in one sentence and suggest trying again in a few minutes.`;
+      if (apps.host === "desktop" && apps.retrying) return ` Connected apps cannot be reached right now, ${NO_APP} say so in one sentence: OpenMausBot keeps trying by itself, so they can check the internet connection and ask again in a minute, or add their own ${KEY_PLACE}.`;
       if (apps.host === "desktop") return ` Connected apps are not answering right now, ${NO_APP} say so in one sentence: restarting OpenMausBot usually brings them back, or they can add their own ${KEY_PLACE}.`;
       return ` Connected apps are not set up here, ${NO_APP} say so in one sentence: they are set up by adding a ${KEY_PLACE}.`;
     case "unsupported":
@@ -82,16 +85,35 @@ const CHIEF_CLAUSE =
 
 function buildSetupPrompt(profileAside: string, apps: SetupConnectedApps, cwd?: string, chief?: boolean): string {
   return (
-    "\n\nThe user explicitly asked you to set yourself up. For this setup request, help configure the bot from what the user tells you." +
+    "\n\nThe user explicitly asked you to set yourself up." +
+    " For recurring work, point to Repeat this on a good answer. Ask only for missing timing, a quality example and limits. Keep one-offs in chat." +
     (chief ? CHIEF_CLAUSE : "") +
     ` First ask at most four questions that change what you would build: what the job is, when it should happen (on demand, on a schedule, or when something arrives), which apps or accounts it touches, and ${folderClause(cwd)}.` +
-    " Then, before any tool call, tell the user in plain language what you intend: who you will be, what you will do and when, where you will work, what you will need from them, and what you will not do. Ask for missing choices, not an extra yes for already-requested actions: changes to your own profile and routines apply immediately, and the person sees each with an Undo." +
+    " Before tools, explain your role, task, timing, workspace, needs and limits in plain language. Ask for missing choices, not an extra yes for already-requested actions: changes to your own profile and routines apply immediately, and the person sees each with an Undo." +
     " First send one message describing the changes you are about to request, then make the tool calls. Follow each result: if applied, continue without another confirmation; if pending, end the turn and wait for its in-app decision. Do not repeat the list or claim success from the permission mode alone." +
     ` Use propose_profile for your identity, standing rules ${profileAside}, and the working folder (cwd), trigger for a schedule or webhook the user describes, and request_credential for any missing token.` +
     connectedAppsClause(apps) +
     SIGN_IN_CLAUSE +
     " Full Access does not supply answers, credentials, or broader permissions for another bot. A credential request still needs the user's secure entry. Report failed or cancelled changes honestly." +
     " Finish by saying exactly what remains for the user to do by hand, such as creating a third-party application or bot token, or deciding a pending review."
+  );
+}
+
+/** For the maker's own first conversation with a new team bot, while nothing says what the bot is for.
+ * `team`: other people use the bot too. */
+export function firstJobPrompt({ team, chief }: { team: boolean; chief?: boolean }): string {
+  return (
+    `\n\nThe person writing made you, and your greeting asked what you should help ${team ? "their team" : "them"} with. You have no title, description or standing instructions yet.` +
+    " If this message says what you are for, even in a few words, call propose_profile now, once, before anything else, with all three:" +
+    ` title, two to five words; description, one line ${team ? "a teammate" : "they"} would understand; soul, under 120 words: what you do, for whom, how you go about it, and what you check with a person before doing.` +
+    (team ? " You are the team's bot, not one person's: everyone who uses you gets what you write there, so write it for all of them and leave out anything private about this person." : "") +
+    " Write in the person's language. Ask nothing first, not even for a yes, and keep your name unless they give you another." +
+    " If they also said when it should happen, make that with trigger." +
+    " Then reply in one or two short sentences: say what you do from now on, and either start on it or ask the one question you most need answered, never more than one. They see the change in this chat and can undo it, so do not list it." +
+    " If the message does not say what you are for, like a hello or a question about what you can do, change nothing: answer it in a sentence and ask again what you should help with." +
+    " If it is plainly a single task for right now, just do it and change nothing." +
+    " To the person, never use the words set up, profile, soul or configure." +
+    (chief ? CHIEF_CLAUSE : "")
   );
 }
 

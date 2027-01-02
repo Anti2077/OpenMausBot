@@ -5,12 +5,17 @@ import { modelContextWindow } from "./model-context-window.ts";
 export const DEFAULT_CONTEXT_WINDOW = 128_000;
 const positive = (n: number | null | undefined): n is number => typeof n === "number" && Number.isFinite(n) && n > 0;
 
-export function contextWindowFor(model: string | undefined, catalog?: ModelCatalog, reported?: number): number {
-  if (positive(reported)) return reported;
+export function knownContextWindow(model: string | undefined, catalog?: ModelCatalog): number | undefined {
   const declared = catalog?.options.find((option) => option.id === model)?.contextWindow;
   if (positive(declared)) return declared;
-  const inferred = model ? modelContextWindow(model) : undefined;
-  return positive(inferred) ? inferred : DEFAULT_CONTEXT_WINDOW;
+  if (catalog && model && /^grok-4\.[567]$/i.test(model)) return 256_000;
+  const inferred = modelContextWindow(model);
+  return positive(inferred) ? inferred : undefined;
+}
+
+export function contextWindowFor(model: string | undefined, catalog?: ModelCatalog, reported?: number): number {
+  if (positive(reported)) return reported;
+  return knownContextWindow(model, catalog) ?? DEFAULT_CONTEXT_WINDOW;
 }
 
 /** A "meter" reading (an ACP agent's own usage_update) is shown only; it never times OpenMausBot's compaction. */

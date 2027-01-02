@@ -19,6 +19,8 @@
 //       FAKE_ACP_ASK_PARAMS; the client's reply is written to FAKE_ACP_ASK_ANSWER. FAKE_ACP_ASK_TIMING=after-result
 //       asks between turns)
 //     | interleave (message, tool, message, tool, message) | no-session-config (set_mode/set_model answer -32601)
+//     | agy-subagents (Antigravity invoke_subagent launch, forwarded child/grandchild tool updates, and MCP control)
+//     | agy-swarm (Antigravity swarm add multi-worker launch, forwarded worker updates, and swarm board/wait/kill tools)
 //     | set-model-internal-error (set_model answers -32603)
 //     | ask-peer | delegate-peer | chief-delegate | create-peer (coordinate_bots through the injected agents
 //       MCP; FAKE_ACP_REDELEGATE_FILE, FAKE_ACP_TASKID_FILE; a hand-off result wake gets a fixed line)
@@ -71,6 +73,8 @@
 //   FAKE_ACP_MODELS  model ids: opencode-shaped configOptions and set_config_option (-32602 for others);
 //     a new session starts on AGY_ACP_DEFAULT_MODEL when set, taken unchecked as agy_acp_server 1.1.1 does
 //   FAKE_ACP_MODELS_FILE  the same list, read once at startup, as `opencode acp` never re-reads a login
+//   FAKE_ACP_LOADED_MODEL  the model a loaded session is on, also one its list lacks, as OpenCode 2.4.5 names the model
+//     a session ran on whatever it offers now
 //   FAKE_ACP_MODELS_REFRESH_FROM  `models --refresh` copies this file over FAKE_ACP_MODELS_FILE, as OpenCode 1.19.4
 //     refetches its models.dev cache only then; OPENCODE_CONFIG_CONTENT's provider models join any model list
 //   FAKE_ACP_MODELS_LIST=v2  OpenCode 2: `models` answers empty with exit 0, `models --verbose` and `models --refresh` exit 1;
@@ -78,7 +82,10 @@
 //   FAKE_ACP_MODELS_LOCK  path: as OpenCode 1.19.4, a `models` or `acp` process without OPENCODE_DISABLE_MODELS_FETCH=1
 //     starts a catalog fetch under this lock and, ended early, leaves it; `models --refresh` fails while it is held
 //   FAKE_ACP_VERBOSE_FAIL_ONCE  marker path: the first `models --verbose` fails, like a new OpenCode home's first run
+//   FAKE_ACP_MODEL_COSTS  JSON map of model id to { input, output }, included in `models --verbose`
 //   FAKE_ACP_MODEL_STICKS  set_config_option succeeds but keeps the old model
+//   FAKE_ACP_MODELS_MISSING_ONCE  marker path: the process started while it exists removes it and lists no models (no model
+//     option, -32602 for every model), as Antigravity's ACP server can answer just after a cold start
 //   FAKE_ACP_OMIT_MODEL_VALUE  when the live model equals this id, the model option has no currentValue
 //     (Copilot CLI 1.0.105 does this for auto)
 //   FAKE_ACP_EXIT_ON_MODEL  the process exits when set_config_option selects this model
@@ -86,6 +93,7 @@
 //     are still answered
 //   FAKE_ACP_VARIANTS  JSON map model -> {id?, currentValue?, options} of ACP select values
 //   FAKE_ACP_CONFIG_UPDATES  JSON [{after, sessionId?, configOptions, replay?}] emitted after the named response
+//   FAKE_ACP_TEXT_USAGE  JSON usage at the root of a FAKE_ACP_TEXT_REPLY result, instead of its default counts
 //   FAKE_ACP_USAGE_ROOT  usage at the prompt result's root, as opencode 1.18.18 sends it
 //   FAKE_ACP_USAGE_UPDATES_FILE  JSON numbers re-read per prompt, each sent as usage_update {used, size: 200000}
 //   FAKE_ACP_UPDATES_FILE  JSON array of session/update params ({update, _meta?}) re-read per prompt, sent as-is
@@ -93,6 +101,7 @@
 //   FAKE_ACP_MODE_ACK_FILE  while it exists a mode switch answers "empty" (no configOptions) or "error"
 //   FAKE_ACP_EXTRA_CONFIG_ERROR  JSON {code, message}: every set of a FAKE_ACP_EXTRA_CONFIG_IDS option answers this error
 //   FAKE_ACP_HANG_ON  a prompt whose text holds this hangs as in mode hang; others answer
+//   FAKE_ACP_DROID_SIGNIN=1  authenticate with methodId device-pairing sends elicitation/create {mode:url} and holds until the client accepts
 //   FAKE_ACP_SESSION_CLOSE=1  initialize advertises sessionCapabilities.close (OpenCode 1.19); session/close answers {}
 //     after FAKE_ACP_SESSION_CLOSE_MS; =error advertises it and answers every session/close with an error
 //   FAKE_ACP_SESSION_ID  the first session's id (default fake-acp-session); later ones add -2, -3, …
@@ -127,7 +136,8 @@
 //     FAKE_ACP_HERMES_COMMANDS lists the commands sessions advertise (default help,steer,queue).
 //   FAKE_ACP_MODE=opencode-steer  OpenCode 2.3's `_session/steering`: initialize reports _meta.steering.supported; a prompt says
 //     "working. ", waits for FAKE_ACP_GATE_FILE, then says "done" and every steer it took. `_session/steering` answers
-//     {outcome:"steered"}, or {outcome:"promptRequired"} with no prompt running (FAKE_ACP_STEER_FAIL=rpc: a JSON-RPC error).
+//     {outcome:"steered"}, or {outcome:"promptRequired"} with no prompt running (FAKE_ACP_STEER_FAIL=rpc: a JSON-RPC error;
+//     while FAKE_ACP_STEER_HOLD_FILE exists the answer goes out with the turn's own finish, in one flush).
 //   FAKE_ACP_MODE=devin-steer  Devin's second `session/prompt`: initialize reports agentCapabilities._meta["cognition.ai/midTurnPrompts"];
 //     a prompt during a running one joins it, and both end together with the same usage and _meta["cognition.ai/userMessageId"].
 //   FAKE_ACP_MODE=grok-steer  Grok's second `session/prompt` with `[ui] follow_up_behavior = "steer"` in GROK_HOME/config.toml: a prompt
@@ -140,13 +150,15 @@
 //     notification {sessionId, promptId: the prompt's _meta.promptId, stopReason: FAKE_ACP_COMPLETE_STOP (end_turn),
 //     agentResult: FAKE_ACP_COMPLETE_RESULT (null)}, then answers per FAKE_ACP_COMPLETE_REPLY: "after" (default) at once
 //     with that stopReason and usage, "never", "late" after FAKE_ACP_COMPLETE_REPLY_MS (3500) with "late words" and usage,
-//     "late-bare" the same reply with no words, or "rate-limit-error" (JSON-RPC -32003). FAKE_ACP_COMPLETE_NAMES (own) lists the prompts the notifications name:
+//     "late-bare" the same reply with no words as the next prompt arrives, or "rate-limit-error" (JSON-RPC -32003). FAKE_ACP_COMPLETE_NAMES (own) lists the prompts the notifications name:
 //     own, none (no promptId), task (a background task's task-completed-… id), other-session.
 //   FAKE_ACP_START_FAILURE  this line on stderr at startup, then exit 1 before reading anything, as grok 1.0.x does when it
 //     cannot start its threads
+const steeredWords = (text: string) => text.replace(/\[OpenMausBot: this is a modification of the task already in progress,[^\]]*\]\n\n/u, "");
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { join } from "node:path";
 import { constants, zstdCompressSync } from "node:zlib";
 
 const mode = process.env.FAKE_ACP_MODE ?? "happy";
@@ -211,6 +223,20 @@ function playStreamScript(script: StreamScript, play: { chunk(step: StreamStep, 
   }, 500);
   orphanWatch.unref();
 }
+// `opencode auth list` as OpenCode 1.18.27 prints it: one line per stored login (OPENCODE_AUTH_CONTENT in place of the xdg
+// file), provider and kind, never a key. Answered before anything below counts a launch or spends a one-time marker;
+// FAKE_ACP_AUTH_LIST_LOG gets a line per call.
+if (process.argv[2] === "auth" && process.argv[3] === "list") {
+  if (process.env.FAKE_ACP_AUTH_LIST_LOG) appendFileSync(process.env.FAKE_ACP_AUTH_LIST_LOG, "auth list\n");
+  const home = process.env.HOME || process.env.USERPROFILE || "";
+  const file = join(process.env.XDG_DATA_HOME || join(home, ".local", "share"), "opencode", "auth.json");
+  let logins: Record<string, { type?: string }> = {};
+  try { logins = JSON.parse(process.env.OPENCODE_AUTH_CONTENT?.trim() || readFileSync(file, "utf8")) ?? {}; } catch {}
+  const names: Record<string, string> = { "opencode-go": "OpenCode Go", opencode: "OpenCode Zen", openrouter: "OpenRouter" };
+  const held = Object.entries(logins).filter(([, entry]) => entry && typeof entry === "object");
+  process.stdout.write(`\u001b[0m\n┌  Credentials \u001b[90m${file}\n│\n${held.map(([id, entry]) => `●  ${names[id] ?? id} \u001b[90m${entry.type ?? "api"}\n│\n`).join("")}└  ${held.length} credentials\n\n`);
+  process.exit(0);
+}
 const ONE_PIXEL_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 const modelsText = process.env.FAKE_ACP_MODELS_FILE && existsSync(process.env.FAKE_ACP_MODELS_FILE)
   ? readFileSync(process.env.FAKE_ACP_MODELS_FILE, "utf8")
@@ -227,6 +253,15 @@ const listedModels = (text: string) => {
   return ids;
 };
 const models = listedModels(modelsText);
+let modelCosts: Record<string, unknown> = {};
+try {
+  const parsed = JSON.parse(process.env.FAKE_ACP_MODEL_COSTS ?? "{}") as unknown;
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) modelCosts = parsed as Record<string, unknown>;
+} catch {}
+if (process.env.FAKE_ACP_MODELS_MISSING_ONCE && !process.argv.includes("--version") && existsSync(process.env.FAKE_ACP_MODELS_MISSING_ONCE)) {
+  unlinkSync(process.env.FAKE_ACP_MODELS_MISSING_ONCE);
+  models.length = 0;
+}
 if (process.env.FAKE_ACP_MODELS_LIST === "v2" && process.env.FAKE_ACP_MODELS_REFRESH_FROM && process.argv[2] === "acp") {
   setTimeout(() => {
     const upstream = readFileSync(process.env.FAKE_ACP_MODELS_REFRESH_FROM!, "utf8");
@@ -360,6 +395,7 @@ const dumpEnv = Object.fromEntries(
     "FAKE_ACP_DUMP_PROMPT",
     "TEST_POLICY",
     "OPENCODE_API_KEY",
+    "OPENCODE_CONFIG_CONTENT",
     "OPENCODE_PERMISSION",
     "OPENCODE_DISABLE_AUTOUPDATE",
     "OPENCODE_DISABLE_CLAUDE_CODE_PROMPT",
@@ -438,6 +474,10 @@ if (argv[0] === "exec" && argv.includes("--help")) {
 if (process.env.FAKE_ACP_DUMP) {
   writeDumpAtomic(process.env.FAKE_ACP_DUMP, JSON.stringify(dumpState, null, 2));
 }
+if (argv.includes("--version")) {
+  console.log(process.env.FAKE_ACP_VERSION ?? "fake-acp 1.0.0");
+  process.exit(0);
+}
 if (process.env.FAKE_ACP_LAUNCH_COUNT_FILE) {
   let launches = 0;
   try {
@@ -446,10 +486,6 @@ if (process.env.FAKE_ACP_LAUNCH_COUNT_FILE) {
   try {
     writeFileSync(process.env.FAKE_ACP_LAUNCH_COUNT_FILE, String(launches + 1));
   } catch {}
-}
-if (argv.includes("--version")) {
-  console.log(process.env.FAKE_ACP_VERSION ?? "fake-acp 1.0.0");
-  process.exit(0);
 }
 const gatewayPidFile = process.env.FAKE_ACP_GATEWAY_PID_FILE;
 if (gatewayPidFile && argv[0] === "acp" && !existsSync(gatewayPidFile)) {
@@ -520,6 +556,7 @@ if (argv[0] === "models" || argv.includes("--list-models")) {
               name: slug,
               status: "active",
               limit: { context: 200_000 },
+              ...(modelCosts[slug] ? { cost: modelCosts[slug] } : {}),
             }, null, 2),
           ]
         : [slug]).join("\n"),
@@ -541,8 +578,15 @@ if (argv[0] === "models" || argv.includes("--list-models")) {
 
 // ACP names the session in every update and request: the one whose request this answers, or the live one.
 const answering = new AsyncLocalStorage<string>();
+const SESSION_METHODS = new Set([
+  "session/update",
+  "session/request_permission",
+  "elicitation/create",
+  "session/elicitation",
+  "_session/elicitation",
+]);
 const out = (obj: any) => {
-  if ((obj?.method === "session/update" || obj?.method === "session/request_permission") && obj.params && obj.params.sessionId === undefined) {
+  if (SESSION_METHODS.has(obj?.method) && obj.params && obj.params.sessionId === undefined) {
     obj = { ...obj, params: { sessionId: answering.getStore() ?? liveSession ?? "fake-acp-session", ...obj.params } };
   }
   process.stdout.write(JSON.stringify(obj) + "\n");
@@ -591,6 +635,7 @@ let permissionPriorSent = false;
 let onPermissionAnswered: ((allowed: boolean) => void) | null = null;
 let lastPermissionCancelled = false;
 let pendingAskQuestionId: number | null = null;
+let pendingDroidSignInId: unknown = null;
 let onAskQuestionAnswered: (() => void) | null = null;
 
 let hangingPromptId: unknown = null;
@@ -899,7 +944,132 @@ function playReasoningTurn() {
   out({ jsonrpc: "2.0", method: "session/update", params: { update: { sessionUpdate: "agent_thought_chunk", content: { text: " without ever producing an answer" } } } });
 }
 
+function playAgySubagentsTurn(sessionId: string) {
+  const send = (update: Record<string, unknown>) => out({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } });
+  const childId = "11111111-2222-4333-8444-555555555555";
+  const grandChildId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  send({
+    sessionUpdate: "tool_call",
+    toolCallId: "sub-launch-1",
+    kind: "other",
+    title: "Running invoke_subagent",
+    status: "in_progress",
+    rawInput: { TypeName: "research", Role: "Codebase Researcher", Prompt: "Audit auth token=sk-live-secret-9999", Model: "flash" },
+  });
+  send({
+    sessionUpdate: "tool_call_update",
+    toolCallId: "sub-launch-1",
+    status: "completed",
+    rawOutput: { conversationId: childId },
+  });
+  send({
+    sessionUpdate: "tool_call",
+    toolCallId: `${childId}:child-read-1`,
+    kind: "read",
+    title: "Read server/index.ts",
+    status: "in_progress",
+    rawInput: { path: "server/index.ts" },
+  });
+  send({
+    sessionUpdate: "tool_call_content_chunk",
+    toolCallId: `${childId}:child-read-1`,
+    content: { type: "text", text: "reading lines 1-40" },
+  });
+  send({
+    sessionUpdate: "tool_call_update",
+    toolCallId: `${childId}:child-read-1`,
+    status: "completed",
+    rawOutput: { lines: 40 },
+  });
+  send({
+    sessionUpdate: "tool_call",
+    toolCallId: `${childId}:${grandChildId}:gc-search-1`,
+    kind: "search",
+    title: "Search symbols",
+    status: "completed",
+    rawOutput: { hits: 3 },
+  });
+  send({
+    sessionUpdate: "tool_call",
+    toolCallId: "mcp-sub-1",
+    kind: "other",
+    title: "Running invoke_subagent",
+    status: "completed",
+    _meta: { is_mcp_tool_call: true },
+    rawInput: { Role: "MCP Fake", Prompt: "Not native" },
+  });
+  send({ sessionUpdate: "agent_message_chunk", content: { text: "subagent research complete" } });
+}
+
+function playAgySwarmTurn(sessionId: string) {
+  const send = (update: Record<string, unknown>) => out({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } });
+  const w1 = "22222222-3333-4444-8555-666666666666";
+  const w2 = "33333333-4444-4555-8666-777777777777";
+  send({
+    sessionUpdate: "tool_call",
+    toolCallId: "swarm-add-1",
+    kind: "other",
+    title: "Running swarm",
+    status: "in_progress",
+    _meta: { antigravity: { swarm: { tool: "swarm", action: "add" } } },
+    rawInput: { action: "add", name: "worker", brief: "Review server", tasks: ["Audit routes", "Check tests"] },
+  });
+  send({
+    sessionUpdate: "tool_call_update",
+    toolCallId: "swarm-add-1",
+    status: "completed",
+    rawOutput: {
+      workers: [
+        { conversation_id: w1, name: "worker-1", model: "gemini-4-neon-high" },
+        { conversation_id: w2, name: "worker-2", model: "gemini-4-neon-medium" },
+      ],
+    },
+  });
+  send({
+    sessionUpdate: "tool_call",
+    toolCallId: `${w1}:w1-read`,
+    kind: "read",
+    title: "Read routes.ts",
+    status: "completed",
+    rawOutput: { ok: true },
+  });
+  send({
+    sessionUpdate: "tool_call",
+    toolCallId: `${w2}:w2-test`,
+    kind: "execute",
+    title: "Run vitest",
+    status: "completed",
+    rawOutput: { passed: 12 },
+  });
+  send({
+    sessionUpdate: "tool_call",
+    toolCallId: "board-read-1",
+    kind: "read",
+    title: "Running read_board",
+    status: "completed",
+    rawInput: { channel: "ops" },
+  });
+  send({
+    sessionUpdate: "tool_call",
+    toolCallId: "board-wait-1",
+    kind: "other",
+    title: "Running swarm_wait",
+    status: "completed",
+    rawInput: {},
+  });
+  send({
+    sessionUpdate: "tool_call",
+    toolCallId: "swarm-kill-1",
+    kind: "other",
+    title: "Running swarm",
+    status: "completed",
+    rawInput: { action: "kill", name: "worker-1" },
+  });
+  send({ sessionUpdate: "agent_message_chunk", content: { text: "swarm complete" } });
+}
+
 let buf = "";
+process.stdin.setEncoding("utf8");
 process.stdin.on("data", (c) => {
   buf += c;
   let nl;
@@ -935,13 +1105,29 @@ function advertiseHermesCommands(sessionId: string) {
     availableCommands: (process.env.FAKE_ACP_HERMES_COMMANDS ?? "help,steer,queue").split(",").map((name) => ({ name, description: name })) } } });
 }
 
-let gatedTurn: { run: string; steers: string[]; pending: unknown[] } | null = null;
+function advertiseAvailableCommands(sessionId: string) {
+  const raw = process.env.FAKE_ACP_AVAILABLE_COMMANDS;
+  if (raw !== undefined) {
+    try {
+      const availableCommands = JSON.parse(raw);
+      if (Array.isArray(availableCommands)) {
+        out({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "available_commands_update", availableCommands } } });
+      }
+    } catch { /* invalid test JSON */ }
+    return;
+  }
+  if (mode === "hermes-steer") advertiseHermesCommands(sessionId);
+}
+
+let gatedTurn: { run: string; steers: string[]; pending: unknown[]; lateSteers: unknown[] } | null = null;
 let gatedRuns = 0;
+let lateReply: (() => void) | undefined;
 /** A prompt that says "working. " and waits for FAKE_ACP_GATE_FILE. devin-steer: a prompt during it joins the run and is
  * answered with the first one, with the same usage and run id, as Devin does. opencode-steer: only `_session/steering` joins it. */
 function grokCompletePrompt(msg: any) {
   const sessionId = msg.params?.sessionId, own = msg.params?._meta?.promptId, stopReason = process.env.FAKE_ACP_COMPLETE_STOP ?? "end_turn";
   const say = (text: string) => out({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
+  lateReply?.();
   say("answered");
   const named: Record<string, { sessionId: unknown; promptId?: unknown }> = {
     own: { sessionId, promptId: own }, none: { sessionId }, task: { sessionId, promptId: "task-completed-00000000-0000-4000-8000-000000000002" },
@@ -954,10 +1140,11 @@ function grokCompletePrompt(msg: any) {
   switch (process.env.FAKE_ACP_COMPLETE_REPLY ?? "after") {
     case "after": result(msg.id, { stopReason, _meta: usage }); break;
     case "never": hangKeepAlive = setInterval(() => {}, 1_000); break;
-    case "late": case "late-bare": setTimeout(() => {
-      if (process.env.FAKE_ACP_COMPLETE_REPLY === "late") say(" late words");
+    case "late": setTimeout(() => {
+      say(" late words");
       result(msg.id, { stopReason, _meta: usage });
     }, Number(process.env.FAKE_ACP_COMPLETE_REPLY_MS ?? 3_500)); break;
+    case "late-bare": lateReply = () => result(msg.id, { stopReason, _meta: usage }); break;
     case "rate-limit-error": out({ jsonrpc: "2.0", id: msg.id, error: { code: -32003, message: "Rate limited", data: { message: process.env.FAKE_ACP_COMPLETE_RESULT ?? "Rate limited" } } }); break;
   }
 }
@@ -966,34 +1153,47 @@ function gatedPrompt(msg: any) {
   const text = (Array.isArray(msg.params?.prompt) ? msg.params.prompt : []).map((block: any) => block?.text ?? "").join("");
   if (gatedTurn && mode === "grok-steer") {
     recordMethod("session/prompt.steer");
-    gatedTurn.steers.push(text);
+    gatedTurn.steers.push(steeredWords(text));
     result(msg.id, { stopReason: "cancelled", _meta: { completionKind: "removedFromQueue" } });
     return;
   }
   if (gatedTurn && mode === "agy-steer") {
     recordMethod("session/prompt.steer");
-    gatedTurn.steers.push(text);
+    gatedTurn.steers.push(steeredWords(text));
     for (const id of gatedTurn.pending.splice(0)) result(id, { stopReason: "end_turn" });
     gatedTurn.pending.push(msg.id);
     return;
   }
-  if (gatedTurn && mode === "devin-steer") {
+  if (gatedTurn && (mode === "devin-steer" || mode === "prompt-steer")) {
     recordMethod("session/prompt.steer");
-    gatedTurn.steers.push(text);
+    if (process.env.FAKE_ACP_STEER_FAIL === "rpc") {
+      out({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "steer prompt failed" } });
+      return;
+    }
+    gatedTurn.steers.push(steeredWords(text));
     gatedTurn.pending.push(msg.id);
     return;
   }
-  const turn = { run: `run-${++gatedRuns}`, steers: [] as string[], pending: [msg.id] as unknown[] };
+  const turn = { run: `run-${++gatedRuns}`, steers: [] as string[], pending: [msg.id] as unknown[], lateSteers: [] as unknown[] };
   gatedTurn = turn;
   const say = (line: string) => out({ jsonrpc: "2.0", method: "session/update",
     params: { sessionId: msg.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: line } } } });
   if (process.env.FAKE_ACP_STEER_QUIET !== "1") say("working. ");
   const finish = () => {
     gatedTurn = null;
-    if (process.env.FAKE_ACP_STEER_QUIET !== "1") say(`done${turn.steers.length ? `; steered: ${turn.steers.join(" | ")}` : ""}`);
+    // A held _session/steering is answered in the same flush as the turn's own end, the way an agent
+    // answering at a step boundary reports the queued steer with the prompt result that ends the turn.
+    const frames: any[] = turn.lateSteers.map((id) => ({ jsonrpc: "2.0", id, result: { outcome: "steered" } }));
+    if (process.env.FAKE_ACP_STEER_QUIET !== "1") frames.push({ jsonrpc: "2.0", method: "session/update",
+      params: { sessionId: msg.params.sessionId, update: { sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: `done${turn.steers.length ? `; steered: ${turn.steers.join(" | ")}` : ""}` } } } });
+    const held = mode === "devin-steer" ? process.env.FAKE_ACP_RPC_FAILURE_FILE : undefined;
+    const failure = held && existsSync(held) ? JSON.parse(readFileSync(held, "utf8")) : null;
+    if (failure && process.env.FAKE_ACP_RPC_FAILURE_ONCE === "1") unlinkSync(held!);
     for (const id of turn.pending) {
-      result(id, { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 5 }, _meta: { "cognition.ai/userMessageId": turn.run } });
+      frames.push(failure ? { jsonrpc: "2.0", id, error: failure } : { jsonrpc: "2.0", id, result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 5 }, _meta: { "cognition.ai/userMessageId": turn.run } } });
     }
+    process.stdout.write(frames.map((frame) => JSON.stringify(frame)).join("\n") + "\n");
   };
   const gate = process.env.FAKE_ACP_GATE_FILE;
   if (!gate || existsSync(gate)) return finish();
@@ -1004,7 +1204,8 @@ function gatedPrompt(msg: any) {
   }, 50);
 }
 
-/** OpenCode's `_session/steering`: promptRequired when no turn runs; FAKE_ACP_STEER_FAIL=rpc answers a JSON-RPC error. */
+/** OpenCode's `_session/steering`: promptRequired when no turn runs; FAKE_ACP_STEER_FAIL=rpc answers a JSON-RPC error.
+ * While FAKE_ACP_STEER_HOLD_FILE exists the answer is deferred to the turn's own finish, written with it in one flush. */
 function sessionSteering(msg: any) {
   if (process.env.FAKE_ACP_STEER_FAIL === "rpc") {
     out({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "unsupported_control" } });
@@ -1012,7 +1213,12 @@ function sessionSteering(msg: any) {
   }
   if (!gatedTurn) return result(msg.id, { outcome: "promptRequired" });
   const prompt = Array.isArray(msg.params?.prompt) ? msg.params.prompt : [];
-  gatedTurn.steers.push(prompt.map((block: any) => block?.text ?? "").join(""));
+  gatedTurn.steers.push(steeredWords(prompt.map((block: any) => block?.text ?? "").join("")));
+  const held = process.env.FAKE_ACP_STEER_HOLD_FILE;
+  if (held && existsSync(held)) {
+    gatedTurn.lateSteers.push(msg.id);
+    return;
+  }
   result(msg.id, { outcome: "steered" });
 }
 
@@ -1040,7 +1246,7 @@ function hermesPrompt(msg: any) {
     }
     if (process.env.FAKE_ACP_STEER_FAIL === "1") say("⚠️ Steer failed: the agent is compressing its context");
     else {
-      hermesTurn.steers.push(steer);
+      hermesTurn.steers.push(steeredWords(steer));
       say(`⏩ Steer queued for the active turn: ${steer.slice(0, 80)}${steer.length > 80 ? "..." : ""}\n`);
     }
     result(msg.id, { stopReason: "end_turn" });
@@ -1072,6 +1278,23 @@ function hermesPrompt(msg: any) {
 function handle(msg: any) {
   if (msg.id !== undefined && (msg.result !== undefined || msg.error !== undefined) && msg.id === pendingAskQuestionId) {
     pendingAskQuestionId = null;
+    if (pendingDroidSignInId !== null) {
+      const accepted = msg.result?.action === "accept" || msg.result?.action?.action === "accept";
+      const id = pendingDroidSignInId;
+      pendingDroidSignInId = null;
+      if (!accepted) {
+        out({ jsonrpc: "2.0", id, error: { code: -32000, message: "Sign-in cancelled" } });
+        return;
+      }
+      const home = process.env.FACTORY_HOME_OVERRIDE || process.env.HOME || "";
+      const authFile = `${home}/.factory/auth.v2.file`;
+      const poll = setInterval(() => {
+        if (!existsSync(authFile)) return;
+        clearInterval(poll);
+        result(id, {});
+      }, 50);
+      return;
+    }
     if (process.env.FAKE_ACP_ASK_ANSWER) {
       // Written aside and renamed in, so a test that sees the file never reads it half-written.
       const partial = `${process.env.FAKE_ACP_ASK_ANSWER}.partial`;
@@ -1095,6 +1318,9 @@ function handle(msg: any) {
   recordMethod(msg.method, msg.params?.sessionId, msg.params?._meta);
 
   switch (msg.method) {
+    case "_auth/status":
+      if (!failRpc(msg)) result(msg.id, JSON.parse(process.env.FAKE_ACP_VIBE_STATUS ?? "{}"));
+      break;
     case "initialize": {
       if (process.env.FAKE_ACP_DUMP) writeFileSync(`${process.env.FAKE_ACP_DUMP}.initialize.json`, JSON.stringify(msg.params));
       if (failRpc(msg)) break;
@@ -1123,11 +1349,15 @@ function handle(msg: any) {
           ? {
               ...(mode === "devin-steer" && process.env.FAKE_ACP_STEERING !== "off" ? { _meta: { "cognition.ai/midTurnPrompts": true } } : {}),
               ...(capabilityMeta ? { _meta: JSON.parse(capabilityMeta) } : {}),
-              ...(agentName ? { loadSession: true, sessionCapabilities: { resume: true }, auth: { logout: true } } : {}),
-              ...(closesSessions || deletesSessions
-                ? { sessionCapabilities: { ...(closesSessions ? { close: {} } : {}), ...(deletesSessions ? { delete: {} } : {}),
+              ...(agentName ? { loadSession: true, auth: { logout: true } } : {}),
+              ...(agentName || closesSessions || deletesSessions
+                ? { sessionCapabilities: {
+                  ...(agentName ? { resume: true } : {}),
+                  ...(closesSessions ? { close: {} } : {}),
+                  ...(deletesSessions ? { delete: {} } : {}),
                   ...(mode === "background-wake" ? { ...(process.env.FAKE_ACP_NO_CLOSE === "1" ? {} : { close: {} }),
-                    ...(process.env.FAKE_ACP_NO_FORK === "1" ? {} : { fork: {} }) } : {}) } }
+                    ...(process.env.FAKE_ACP_NO_FORK === "1" ? {} : { fork: {} }) } : {}),
+                } }
                 : {}),
               ...(acceptsImages ? { promptCapabilities: { image: true } } : {}),
               ...(mcpTransports.length ? { mcpCapabilities: { http: mcpTransports.includes("http"), sse: mcpTransports.includes("sse") } } : {}),
@@ -1154,6 +1384,21 @@ function handle(msg: any) {
           break;
         }
         apiKeyAuthenticated = true;
+      }
+      if (process.env.FAKE_ACP_DROID_SIGNIN === "1") {
+        pendingDroidSignInId = msg.id;
+        pendingAskQuestionId = 9400;
+        out({
+          jsonrpc: "2.0",
+          id: pendingAskQuestionId,
+          method: "elicitation/create",
+          params: {
+            mode: "url",
+            url: "https://app.factory.ai/pair?code=TEST",
+            message: "Pair this Droid CLI.",
+          },
+        });
+        break;
       }
       result(msg.id, {});
       break;
@@ -1198,7 +1443,7 @@ function handle(msg: any) {
         ...(mdls ? { models: mdls } : {}),
         ...(sm ? { modes: sm } : {}),
       }, "session/new", liveSession);
-      if (mode === "hermes-steer") advertiseHermesCommands(liveSession);
+      advertiseAvailableCommands(liveSession);
       // Like kiro-cli: session/new answers with its cached models, and the rest arrive in an update once its catalog loads.
       const lateModels = listedModels(process.env.FAKE_ACP_LATE_MODELS ?? "");
       if (lateModels.length) {
@@ -1272,6 +1517,7 @@ function handle(msg: any) {
         writeFileSync(`${process.env.FAKE_ACP_DUMP}.mcp.json`, JSON.stringify(msg.params?.mcpServers ?? []));
       }
       if (!cachedLiveLoad) { sessionMcp = acceptedMcp(msg.params?.mcpServers ?? []); holdSessionMcp(); }
+      if (process.env.FAKE_ACP_LOADED_MODEL) currentModel = process.env.FAKE_ACP_LOADED_MODEL;
       const opts = configOptions();
       const mdls = sessionModels();
       liveSession = typeof msg.params?.sessionId === "string" ? msg.params.sessionId : liveSession;
@@ -1289,10 +1535,18 @@ function handle(msg: any) {
       if (process.env.FAKE_ACP_LOAD_UNANSWERED === "1") break;
       const sm = sessionModesPayload();
       resultAndConfigUpdates(msg.id, { ...(opts ? { configOptions: opts } : {}), ...(mdls ? { models: mdls } : {}), ...(sm ? { modes: sm } : {}) }, "session/load", msg.params.sessionId);
-      if (mode === "hermes-steer") advertiseHermesCommands(msg.params.sessionId);
+      advertiseAvailableCommands(msg.params.sessionId);
       break;
     }
     case "session/resume": {
+      if (process.env.FAKE_ACP_LOAD_ERROR) {
+        out({ jsonrpc: "2.0", id: msg.id, error: JSON.parse(process.env.FAKE_ACP_LOAD_ERROR) });
+        break;
+      }
+      if (process.env.FAKE_ACP_LOAD_NULL) {
+        result(msg.id, null);
+        break;
+      }
       if (rejectLiveLoadFile && existsSync(rejectLiveLoadFile) && liveSession === msg.params?.sessionId) {
         out({
           jsonrpc: "2.0",
@@ -1309,6 +1563,7 @@ function handle(msg: any) {
       const sm = sessionModesPayload();
       liveSession = typeof msg.params?.sessionId === "string" ? msg.params.sessionId : liveSession;
       result(msg.id, { ...(opts ? { configOptions: opts } : {}), ...(mdls ? { models: mdls } : {}), ...(sm ? { modes: sm } : {}) });
+      if (liveSession) advertiseAvailableCommands(liveSession);
       break;
     }
     // droid sets model/autonomy here, not via argv. Recorded beside FAKE_ACP_DUMP; last writer wins.
@@ -1454,6 +1709,10 @@ function handle(msg: any) {
       break;
     }
     case "session/prompt": {
+      if (process.env.FAKE_ACP_PROMPT_LOG) {
+        const text = (Array.isArray(msg.params?.prompt) ? msg.params.prompt : []).map((block: { text?: string }) => block?.text ?? "").join("");
+        appendFileSync(process.env.FAKE_ACP_PROMPT_LOG, JSON.stringify({ text }) + "\n");
+      }
       if (process.env.FAKE_ACP_DUMP && (modes.length || models.length)) {
         appendFileSync(`${process.env.FAKE_ACP_DUMP}.prompts.jsonl`, JSON.stringify({
           pid: process.pid, sessionId: msg.params?.sessionId, mode: currentMode, model: currentModel,
@@ -1480,7 +1739,7 @@ function handle(msg: any) {
         hermesPrompt(msg);
         return;
       }
-      if (mode === "opencode-steer" || mode === "devin-steer" || mode === "grok-steer" || mode === "agy-steer") {
+      if (mode === "opencode-steer" || mode === "devin-steer" || mode === "prompt-steer" || mode === "grok-steer" || mode === "agy-steer") {
         gatedPrompt(msg);
         return;
       }
@@ -1509,7 +1768,9 @@ function handle(msg: any) {
         for (let copy = openCopies.get(String(msg.params?.sessionId)) ?? 1; copy > 0; copy -= 1) {
           out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: msg.params?.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: process.env.FAKE_ACP_TEXT_REPLY } } } });
         }
-        result(msg.id, { stopReason: "end_turn", _meta: { inputTokens: 12, outputTokens: 4 } });
+        result(msg.id, process.env.FAKE_ACP_TEXT_USAGE
+          ? { stopReason: "end_turn", usage: JSON.parse(process.env.FAKE_ACP_TEXT_USAGE), _meta: {} }
+          : { stopReason: "end_turn", _meta: { inputTokens: 12, outputTokens: 4 } });
         return;
       }
       const fullPrompt = (Array.isArray(msg.params?.prompt) ? msg.params.prompt : []).map((block: any) => block?.text ?? "").join("");
@@ -1954,6 +2215,8 @@ function handle(msg: any) {
         });
       } else if (mode === "interleave") playInterleaveTurn();
       else if (mode === "reasoning-only") playReasoningTurn();
+      else if (mode === "agy-subagents") playAgySubagentsTurn(String(msg.params?.sessionId ?? liveSession ?? ""));
+      else if (mode === "agy-swarm") playAgySwarmTurn(String(msg.params?.sessionId ?? liveSession ?? ""));
       else if (mode !== "empty-reply") playTurn();
       if (mode === "safe-agent-reads" && agentsMcp) {
         const entry = agentsMcp;
@@ -2055,6 +2318,23 @@ function handle(msg: any) {
         });
         return;
       }
+      if (mode === "elicitation") {
+        pendingAskQuestionId = 9300;
+        hangingPromptId = msg.id;
+        onAskQuestionAnswered = () => {
+          if (hangingPromptId === null) return;
+          hangingPromptId = null;
+          out({ jsonrpc: "2.0", method: "session/update", params: { update: { sessionUpdate: "agent_message_chunk", content: { text: "answered the question" } } } });
+          complete();
+        };
+        out({
+          jsonrpc: "2.0",
+          id: pendingAskQuestionId,
+          method: "elicitation/create",
+          params: process.env.FAKE_ACP_ASK_PARAMS ? JSON.parse(process.env.FAKE_ACP_ASK_PARAMS) : { mode: "form", requestedSchema: { type: "object", properties: {} } },
+        });
+        return;
+      }
       if (mode === "ask-question") {
         const ask = () => {
           pendingAskQuestionId = 9300;
@@ -2077,7 +2357,10 @@ function handle(msg: any) {
           setTimeout(ask, 300);
           return;
         }
+        hangingPromptId = msg.id;
         onAskQuestionAnswered = () => {
+          if (hangingPromptId === null) return;
+          hangingPromptId = null;
           out({ jsonrpc: "2.0", method: "session/update", params: { update: { sessionUpdate: "agent_message_chunk", content: { text: "answered the question" } } } });
           complete();
         };

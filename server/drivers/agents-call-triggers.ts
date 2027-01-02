@@ -19,7 +19,7 @@ const APP_ONLY = ["app", "event", "account"] as const;
 const SAME_CONVERSATION_ONLY = "same_conversation applies only to when=app_event, when=webhook or when=schedule.";
 const REQUEST_ROUTE = "/api/internal/trigger-requests";
 const TAKES = () => ` trigger takes ${argumentNames(fullInputSchema("trigger"))}.`;
-const SCHEDULE_ONLY = ["schedule", "timeout_minutes", "timeoutMinutes", "clear_timeout", "continuity", "overlap", "run_on_startup", "runOnStartup", "script", "script_args", "clear_script"] as const;
+const SCHEDULE_ONLY = ["schedule", "timeout_minutes", "timeoutMinutes", "clear_timeout", "max_ai_runs_per_day", "maxAiRunsPerDay", "continuity", "overlap", "run_on_startup", "runOnStartup", "script", "script_args", "clear_script"] as const;
 
 function jsonRecord(value: unknown): value is Json {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -39,7 +39,7 @@ const SHORT_WEEKDAYS = {
 } as const satisfies Record<string, (typeof WEEKDAYS)[number]>;
 
 const SUPPORTED_SCHEDULES =
-  'Supported schedules: {"type":"once","at":"2026-09-01T09:00:00+05:30"} (future RFC3339 with explicit offset), ' +
+  'Supported schedules: {"type":"event"} (requires a script; no timed ticks), {"type":"once","at":"2026-09-01T09:00:00+05:30"} (future RFC3339 with explicit offset), ' +
   '{"type":"weekly","time":"09:00","weekdays":["monday","friday"]}, {"type":"daily","time":"09:00"} (the computer\'s local time), ' +
   '{"type":"interval","every_minutes":15,"weekdays":["monday","friday"],"window_start":"09:00","window_end":"17:00"} (every_minutes 5 to 1440; optional starts_at and ends_at), ' +
   'or {"type":"cron","expression":"0 9 1 * *","timeZone":"Asia/Kolkata"} (monthly at 09:00 on day 1; five fields, L for the last day, MON#2 for the second Monday, ' +
@@ -62,7 +62,7 @@ function normalizeScheduleInput(args: Json): NormalizedSchedule {
   }
   if (!jsonRecord(raw)) return { error: `The schedule must be a JSON object. ${SUPPORTED_SCHEDULES}` };
   const type = typeof raw.type === "string" ? raw.type.trim().toLowerCase() : "";
-  const fields = type === "once"
+  const fields = type === "event" ? ["type"] : type === "once"
     ? ["type", "at"]
     : type === "weekly" || type === "daily"
       ? ["type", "time", "weekdays"]
@@ -81,6 +81,7 @@ function normalizeScheduleInput(args: Json): NormalizedSchedule {
       : "Weekly and daily times use the computer's timezone from trigger_info.";
     return { error: `Unsupported ${type} schedule field "${unsupported}". ${hint} ${SUPPORTED_SCHEDULES}` };
   }
+  if (type === "event") return { schedule: { type: "event" } };
   if (type === "cron") {
     try {
       return { schedule: { ...normalizeCronSchedule({ type, expression: raw.expression, timeZone: raw.timeZone }) } };
@@ -272,6 +273,16 @@ function routineFields(args: Json): { fields: Json; error?: string } {
   if (runOn != null) fields.runOn = runOn;
   if (args.clear_timeout === true) fields.timeoutMinutes = null;
   else if (timeoutMinutes != null) fields.timeoutMinutes = timeoutMinutes;
+  if (args.max_ai_runs_per_day != null && args.maxAiRunsPerDay != null && args.max_ai_runs_per_day !== args.maxAiRunsPerDay) {
+    return { fields, error: "Choose one max_ai_runs_per_day value; max_ai_runs_per_day and maxAiRunsPerDay disagree." };
+  }
+  const maxAiRunsPerDay = args.max_ai_runs_per_day ?? args.maxAiRunsPerDay;
+  if (maxAiRunsPerDay != null && (
+    typeof maxAiRunsPerDay !== "number" || !Number.isInteger(maxAiRunsPerDay) || maxAiRunsPerDay < 1 || maxAiRunsPerDay > 1440
+  )) {
+    return { fields, error: "max_ai_runs_per_day must be a whole number from 1 to 1,440. It raises the daily cap on the AI runs a routine's checks start; the default is 24." };
+  }
+  if (maxAiRunsPerDay != null) fields.maxAiRunsPerDay = maxAiRunsPerDay;
   if (typeof args.continuity === "boolean") fields.continuity = args.continuity;
   if (args.overlap !== undefined) fields.overlap = args.overlap;
   if (typeof runOnStartup === "boolean") fields.runOnStartup = runOnStartup;
@@ -310,14 +321,15 @@ function appFilter(raw: unknown): { filter?: Json; error?: string } {
   return { filter };
 }
 
-/** Schedule fields plus the webhook's event types and the app event's filter and settings, normalized once; which apply
- *  is checked against the trigger's kind. */
+/** Schedule fields plus the webhook's event types and the app event's account, filter and settings, normalized once;
+ *  which apply is checked against the trigger's kind. */
 function triggerFields(args: Json): { fields: Json; error?: string } {
   const { fields, error } = routineFields(args);
   if (error) return { fields, error };
   const { filter, error: filterError } = appFilter(args.filter);
   if (filterError) return { fields, error: filterError };
   if (filter) fields.filter = filter;
+  if (typeof args.account === "string" && args.account.trim()) fields.account = args.account.trim();
   if (args.event_config !== undefined && args.event_config !== null) {
     if (!jsonRecord(args.event_config)) return { fields, error: 'event_config must be an object of the event\'s settings from trigger_info action=events, e.g. {"channel_id":"C0123"}.' };
     fields.config = args.event_config;
@@ -394,12 +406,15 @@ async function request(body: Json, context: ToolCallContext, done: string): Prom
     const error = typeof r.error === "string" ? r.error : `HTTP ${status}`;
     return { text: `The trigger change did not apply: ${error}\n\nDo not claim it was applied. Fix what the error says, or tell the person plainly what is missing.`, isError: true };
   }
+  if (r.state === "unchanged") return { text: String(r.text) };
   return r.state === "pending" ? pendingText(r) : appliedText(r, done, String(body.action ?? ""));
 }
 
 /** Everything a trigger call may carry beyond the fields it sets. */
 const CALL_KEYS = new Set(["action", "trigger_id", "for_bot_id"]);
-const CREATE_ONLY = ["when", "app", "event", "account", "engine", "repeat"] as const;
+/** Some engines send a boolean as text. */
+const watchAppCannot = (args: Json) => (String(args.watch_app_cannot) === "true" ? { watchAppCannot: true } : {});
+const CREATE_ONLY = ["when", "app", "event", "engine", "repeat"] as const;
 
 export async function callTriggerTool(name: string, args: Json, context: ToolCallContext): Promise<ToolCallResult> {
   const forBotId = typeof args.for_bot_id === "string" && args.for_bot_id.trim() ? args.for_bot_id.trim() : undefined;
@@ -421,9 +436,10 @@ export async function callTriggerTool(name: string, args: Json, context: ToolCal
   if (!triggerId) return { text: `${name === "delete_trigger" ? "delete_trigger" : `trigger action=${action}`} needs the trigger_id from trigger_info.`, isError: true };
   const createOnly = CREATE_ONLY.find((key) => args[key] !== undefined && args[key] !== null);
   if (createOnly) return { text: `${createOnly} applies only to action=create.`, isError: true };
+  if (args.automation_id != null) return { text: "Choose automation_id only when creating an app or webhook trigger.", isError: true };
   const { fields, error } = triggerFields(Object.fromEntries(Object.entries(args).filter(([key]) => !CALL_KEYS.has(key))));
   if (error) return { text: error, isError: true };
-  const body: Json = { action, triggerId, ...(forBotId ? { forBotId } : {}) };
+  const body: Json = { action, triggerId, ...(forBotId ? { forBotId } : {}), ...watchAppCannot(args) };
   if (action === "update") {
     if (!Object.keys(fields).length) return { text: `The update action needs at least one supported field to change.${TAKES()}`, isError: true };
     body.changes = fields;
@@ -471,7 +487,7 @@ async function listEvents(args: Json, context: ToolCallContext): Promise<ToolCal
     : "";
   if (!apps.length) return { text: `No connected app this bot may use offers events.${connect}` };
   return {
-    text: `Events you can watch (delivery "poll" checks every 15 minutes; "instant" arrives at once). Filter at the source with filter for Gmail; put other required settings in event_config:\n${JSON.stringify(apps, null, 2)}${connect}`,
+    text: `Events you can watch (delivery "poll" can take up to 15 minutes; "instant" arrives at once). Filter at the source with filter for Gmail; put other required settings in event_config:\n${JSON.stringify(apps, null, 2)}${connect}`,
   };
 }
 
@@ -482,6 +498,10 @@ async function createTrigger(args: Json, forBotId: string | undefined, context: 
     const limitOnly = ["engine", "repeat"].find((key) => args[key] !== undefined && args[key] !== null);
     if (limitOnly) return { text: `${limitOnly} applies only to when=limit_reset.`, isError: true };
   }
+  const destination = args.automation_id;
+  if (destination != null && (typeof destination !== "string" || !destination.trim() || (when !== "app_event" && when !== "webhook") || forBotId))
+    return { text: "Use automation_id with a webhook or app event for your own bot.", isError: true };
+  const route = destination ? { automationId: destination } : {};
   const { fields, error } = triggerFields(args);
   if (error) return { text: error, isError: true };
   if (!fields.name || !fields.instructions) return { text: `trigger action=create needs name and instructions.${TAKES()}`, isError: true };
@@ -497,12 +517,12 @@ async function createTrigger(args: Json, forBotId: string | undefined, context: 
     const event = typeof args.event === "string" ? args.event.trim() : "";
     if (!app || !event) return { text: "An app_event trigger needs app and event from trigger_info action=events. Call trigger_info action=events first.", isError: true };
     const trigger = {
-      name: fields.name, instructions: fields.instructions, app, event,
-      ...(typeof args.account === "string" && args.account.trim() ? { account: args.account.trim() } : {}),
+      ...route, name: fields.name, instructions: fields.instructions, app, event,
+      ...(fields.account ? { account: fields.account } : {}),
       ...(fields.filter ? { filter: fields.filter } : {}), ...(fields.config ? { config: fields.config } : {}), ...(fields.runOn ? { runOn: fields.runOn } : {}),
       ...(fields.sameConversation !== undefined ? { sameConversation: fields.sameConversation } : {}),
     };
-    return request({ action: "create", kind: "app", trigger, ...(forBotId ? { forBotId } : {}) }, context, `Created the app-event trigger “${String(fields.name)}”`);
+    return request({ action: "create", kind: "app", trigger, ...(forBotId ? { forBotId } : {}), ...watchAppCannot(args) }, context, `Created the app-event trigger “${String(fields.name)}”`);
   }
   if (when === "limit_reset") {
     const misplaced = ["schedule", "webhook_event_types", "webhook_payload_filter", "run_on_startup", "runOnStartup"].find((key) => args[key] !== undefined && args[key] !== null);
@@ -523,7 +543,7 @@ async function createTrigger(args: Json, forBotId: string | undefined, context: 
   }
   const misplaced = SCHEDULE_ONLY.find((key) => args[key] !== undefined && args[key] !== null);
   if (misplaced) return { text: `A webhook trigger fires when its link is called, so it takes no ${misplaced}.`, isError: true };
-  const webhook = { name: fields.name, instructions: fields.instructions, ...(fields.runOn ? { runOn: fields.runOn } : {}), ...(fields.eventTypes ? { eventTypes: fields.eventTypes } : {}),
+  const webhook = { ...route, name: fields.name, instructions: fields.instructions, ...(fields.runOn ? { runOn: fields.runOn } : {}), ...(fields.eventTypes ? { eventTypes: fields.eventTypes } : {}),
     ...(fields.payloadFilter ? { payloadFilter: fields.payloadFilter } : {}),
     ...(fields.sameConversation !== undefined ? { sameConversation: fields.sameConversation } : {}) };
   return request({ action: "create", kind: "webhook", webhook, ...(forBotId ? { forBotId } : {}) }, context, `Created ${label}`);

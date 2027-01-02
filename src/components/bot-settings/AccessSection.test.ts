@@ -9,7 +9,7 @@ import type { useBotSettingsDerived } from "./useBotSettingsDerived";
 const fixture = vi.hoisted(() => ({
   dispatch: vi.fn(),
   mcpError: false,
-  servers: null as null | Array<{ name: string; enabled: boolean }>,
+  servers: null as null | Array<{ name: string; enabled: boolean; optIn?: boolean; bot?: string }>,
   config: null as unknown,
   instances: [] as unknown[],
   capabilities: { host: { homeDir: undefined } as { homeDir: undefined; platform?: string }, localComputer: { available: false, reasonCode: "unsupported" } },
@@ -164,6 +164,21 @@ describe("AccessSection always-allowed list", () => {
     expect(idle).not.toContain("Added access applies from its next turn");
   });
 
+  it("marks a selected-only server, ticks it as a grant for a bot on every server, and words the way back to every server", () => {
+    fixture.servers = [{ name: "notes", enabled: true }, { name: "vinted", enabled: true, optIn: true }];
+    const bare = render(makeBot());
+    expect(bare).toContain("Selected bots only");
+    expect(bare).toMatch(/aria-label="Let this bot use notes"[^>]*aria-checked="true"/);
+    expect(bare).toMatch(/aria-label="Let this bot use vinted"[^>]*aria-checked="false"/);
+    const granted = render(makeBot({ mcpOptIns: ["vinted"] } as Partial<Bot>));
+    expect(granted).toMatch(/aria-label="Let this bot use vinted"[^>]*aria-checked="true"/);
+    const listed = render(makeBot({ mcpServers: ["notes"] }));
+    expect(listed).toContain(">Use every enabled server, plus the selected-only ones ticked here</button>");
+    fixture.servers = [{ name: "notes", enabled: true }];
+    expect(render(makeBot({ mcpServers: ["notes"] }))).toContain(">Use every enabled server</button>");
+    expect(render(makeBot())).not.toContain("Selected bots only");
+  });
+
   it("opens the established app connection flow without authorizing a second way", () => {
     let tree!: ReturnType<typeof AccessSection>;
     function Capture() { tree = AccessSection({ bot: makeBot(), derived: makeDerived() }); return tree; }
@@ -204,6 +219,16 @@ describe("AccessSection always-allowed list", () => {
     expect(markup).toContain('aria-label="Remove shell.run from always allowed"');
     expect(markup).toContain('aria-label="Remove fs.write from always allowed"');
     expect(markup).not.toContain("Nothing standing yet.");
+  });
+
+  it("shows a saved tool grant in words and in full, with the AI's name, and removes it by that name", () => {
+    fixture.instances = [{ instanceId: "openrouter", displayName: "OpenRouter" }];
+    const key = "provider-tool:openrouter:composio:COMPOSIO_MULTI_EXECUTE_TOOL:486d62ab5c1c4cd1";
+    const markup = render(makeBot({ alwaysAllow: [key] }));
+    expect(markup).toContain("Multi execute tool");
+    expect(markup).toContain("composio · OpenRouter");
+    expect(markup).toContain(key);
+    expect(markup).toContain('aria-label="Remove Multi execute tool (composio · OpenRouter, openrouter, COMPOSIO_MULTI_EXECUTE_TOOL, 486d62ab) from always allowed"');
   });
 });
 
@@ -399,6 +424,14 @@ describe("AccessSection Record browser steps", () => {
   };
   const browserOn = () => makeDerived({ browserEnabled: true, desktopBrowser: true, canUseBrowser: true });
 
+  it("explains how to prevent reopening only when browser access is on", () => {
+    const hint = "This bot can reopen the browser after you close it. To prevent that, stop any active turn and turn off this switch.";
+    expect(render(makeBot(), browserOn())).toContain(hint);
+    expect(render(makeBot(), makeDerived({ desktopBrowser: true, canUseBrowser: true, browserAllowed: false }))).not.toContain(hint);
+    expect(render(makeBot(), { ...browserOn(), canUseBrowser: false })).not.toContain(hint);
+    expect(render(makeBot({ computer: "off" }), browserOn())).not.toContain(hint);
+  });
+
   it("asks for the browser first, then says what it saves and for how long, with no prompt", () => {
     expect(render(makeBot())).toContain("Turn on the browser first.");
     expect(render(makeBot(), browserOn())).toContain("Browser steps are not saved.");
@@ -469,5 +502,25 @@ describe("working folder note", () => {
     }
     expect(folderCard(inFolder("/projects/old", "/projects/site"))).toContain("This task is pinned to /projects/old.");
     expect(folderCard(inFolder("/projects/site", "/projects/site"))).not.toContain("This task is pinned");
+  });
+});
+
+describe("working folder: Open folder", () => {
+  const folderCard = (bot: Bot) => renderToStaticMarkup(createElement(StoreProvider, null, createElement(AccessSection, { bot, derived: makeDerived(), parts: ["folder"] })));
+  const desktop = (ogb: object) => vi.stubGlobal("window", { ogb });
+
+  it("is offered beside Choose on the desktop app on this computer, for a bot with a folder of its own", () => {
+    desktop({ pickFolder: () => {}, openFolder: () => {} });
+    expect(folderCard(makeBot({ cwd: "/projects/site" }))).toContain("Open folder");
+    expect(folderCard(makeBot())).not.toContain("Open folder");
+  });
+
+  it("is left out where the folder can't be opened here", () => {
+    desktop({ pickFolder: () => {} });
+    expect(folderCard(makeBot({ cwd: "/projects/site" }))).not.toContain("Open folder");
+    desktop({ pickFolder: () => {}, openFolder: () => {}, remoteClient: { active: true } });
+    expect(folderCard(makeBot({ cwd: "/projects/site" }))).not.toContain("Open folder");
+    desktop({ pickFolder: () => {}, openFolder: () => {} });
+    expect(folderCard(makeBot({ id: "cloud:bot-1", cwd: "/projects/site" }))).not.toContain("Open folder");
   });
 });

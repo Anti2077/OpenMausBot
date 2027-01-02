@@ -1,7 +1,7 @@
 // Packaged: an embedded cua-driver daemon, so macOS TCC grants attribute to OpenMausBot; dev attaches to CuaDriver.app.
 // Agents use the stdio MCP proxy, which executes nothing; the host-owned daemon does.
 
-import { app, ipcMain } from "electron";
+import { app, ipcMain, systemPreferences } from "electron";
 import { execFile } from "node:child_process";
 import { createRequire } from "node:module";
 import { promisify } from "node:util";
@@ -14,9 +14,14 @@ import { pathToFileURL } from "node:url";
 import localOriginModule from "./local-origin.cjs";
 import { createLocalComputerGrant } from "./local-computer-grant.mjs";
 import { driverFailure } from "./cua-failure.mjs";
-import { createHelperRestarts, followLinuxConnection } from "./cua-restart.mjs";
+import { createHelperRestarts, followLinuxConnection, linuxRestartResult } from "./cua-restart.mjs";
 import { watchDriver } from "./cua-watch.mjs";
 import { missingPermissions } from "./lent-screen-failures.mjs";
+import {
+  createMacPermissionPrompts,
+  MAC_PERMISSION_PROMPTS_DISABLED_CODE,
+  MAC_PERMISSION_PROMPTS_DISABLED_MESSAGE,
+} from "./mac-permission-prompts.mjs";
 
 const { localOnly } = localOriginModule;
 
@@ -40,6 +45,9 @@ const STANDALONE_SOCKET = path.join(
   app.getPath("home"),
   "Library/Caches/cua-driver/cua-driver.sock",
 );
+// The person's own driver may be any version: since 0.77.0 a bare `mcp` serves only a small packed tool list, `--socket`
+// serves the full one on all of them, and versions before 0.77.0 refuse `--legacy-mcp`.
+const STANDALONE_MCP_ARGS = ["mcp", "--socket", STANDALONE_SOCKET];
 const HOST_BUNDLE_ID = "com.openmausbot.app";
 // cua-driver 0.63 reads both as booleans ("0" and "false" both turn them off); "false" everywhere, as Linux needs.
 const CUA_ENV = { CUA_DRIVER_RS_TELEMETRY_ENABLED: "false", CUA_DRIVER_RS_UPDATE_CHECK: "false" };
@@ -71,16 +79,45 @@ let stateListener = () => {};
 const connectionStore = createCuaConnectionStore({
   getUserData: () => app.getPath("userData"),
 });
+const macPermissionPrompts = createMacPermissionPrompts({
+  file: () => path.join(app.getPath("userData"), "mac-permission-prompts.json"),
+});
+
+export function macPermissionPromptsDisabled() {
+  return process.platform === "darwin" && macPermissionPrompts.disabled();
+}
+
+function permissionPromptsDisabledConnection() {
+  return {
+    mode: "unavailable",
+    reasonCode: MAC_PERMISSION_PROMPTS_DISABLED_CODE,
+    reason: MAC_PERMISSION_PROMPTS_DISABLED_MESSAGE,
+  };
+}
+
+function permissionPromptsDisabledStatus() {
+  return {
+    enabled: false,
+    status: "unavailable",
+    reasonCode: MAC_PERMISSION_PROMPTS_DISABLED_CODE,
+    message: MAC_PERMISSION_PROMPTS_DISABLED_MESSAGE,
+  };
+}
+
 const localComputerGrant = createLocalComputerGrant({
   connection: () => connectionStore.get(),
   log: (line) => console.error(`[cua] ${line}`),
 });
 const helperRestarts = createHelperRestarts({
   restart: async () => {
-    if (process.platform === "linux") return (await (await ensureLinuxRuntime()).retry())?.status === "ready";
+    if (process.platform === "linux") return linuxRestartResult(await (await ensureLinuxRuntime()).retry());
     const connection = await startCua({ attempt: RETRY_AFTER_MS.length });
     if (connection?.mode === "embedded" || connection?.mode === "standalone") return true;
-    return driverBlocked(connection?.reason) || missingPermissions(connection?.reason).length > 0 ? "needs-person" : false;
+    return connection?.reasonCode === MAC_PERMISSION_PROMPTS_DISABLED_CODE ||
+      driverBlocked(connection?.reason) ||
+      missingPermissions(connection?.reason).length > 0
+      ? "needs-person"
+      : false;
   },
   // Linux already published its own unavailable record: a legacy-shaped one would not fit its schema.
   report: (reason) => { if (process.platform !== "linux") persistAndNotify({ mode: "unavailable", reason }); },
@@ -98,7 +135,8 @@ function ensureLinuxRuntime({ recheck = false } = {}) {
 async function loadLinuxRuntime() {
   const hyprlandPlugin = await probeCuaHyprlandPlugin({ env: process.env });
   const support = linuxLocalControlSupport(process.platform, process.env, { hyprlandPlugin });
-  linuxRuntimeAwaitsPlugin = support.reasonCode === "linux-hyprland-plugin-required";
+  linuxRuntimeAwaitsPlugin =
+    support.reasonCode === "linux-hyprland-plugin-required" || support.reasonCode === "linux-hyprland-plugin-abi";
   if (!support.available) {
     linuxRuntime = createUnavailableLinuxRuntime({
       connectionStore,
@@ -257,7 +295,7 @@ async function attachStandalone(signal) {
     mode: "standalone",
     socketPath: STANDALONE_SOCKET,
     mcpCommand: driver,
-    mcpArgs: ["mcp"],
+    mcpArgs: STANDALONE_MCP_ARGS,
     mcpEnv: { ...CUA_ENV },
   };
 }
@@ -268,13 +306,14 @@ function embeddedSocketPath() {
   return preferred.length < 100 ? preferred : `/tmp/cua-omb-${process.pid}.sock`;
 }
 
-async function startEmbedded(binary, signal) {
+async function startEmbedded(binary, signal, askPermissions) {
   // The packaged app ships no general node_modules, so a bare package import only works in dev.
   const sdk = await loadEmbeddedSdk();
   signal.throwIfAborted();
-  // CUA's embedding contract needs grants before the daemon starts, asked from Electron main so macOS attributes them here.
+  // CUA's embedding contract needs grants before the daemon starts; asked only on request, from Electron main so macOS attributes them here.
   if (process.platform === "darwin") {
-    const permissionStatus = sdk.requestMacOSPermissions();
+    const permissionStatus = askPermissions ? sdk.requestMacOSPermissions()
+      : { accessibility: systemPreferences.isTrustedAccessibilityClient(false), screenRecording: systemPreferences.getMediaAccessStatus("screen") === "granted" };
     if (!sdk.hasRequiredMacOSPermissions(permissionStatus)) {
       const missing = [
         !permissionStatus.accessibility && "Accessibility",
@@ -319,10 +358,11 @@ async function startEmbedded(binary, signal) {
   }
 }
 
-export async function startCua({ attempt = 0 } = {}) {
+export async function startCua({ attempt = 0, askPermissions = false } = {}) {
   if (process.platform === "linux") return (await ensureLinuxRuntime()).initialize();
   const tooOld = macDriverUnsupported(process.platform, os.release());
   if (tooOld) return persistAndNotify({ mode: "unavailable", ...tooOld });
+  if (macPermissionPromptsDisabled()) return persistAndNotify(permissionPromptsDisabledConnection());
   clearTimeout(retryTimer);
   retryTimer = null;
   lifecycleGeneration++;
@@ -343,7 +383,7 @@ export async function startCua({ attempt = 0 } = {}) {
 
   if (wantEmbedded) {
     try {
-      nextConnection = await startEmbedded(binary, signal);
+      nextConnection = await startEmbedded(binary, signal, askPermissions);
     } catch (err) {
       signal.throwIfAborted();
       try {
@@ -368,7 +408,7 @@ export async function startCua({ attempt = 0 } = {}) {
       mode: "standalone",
       socketPath: STANDALONE_SOCKET,
       mcpCommand: binary,
-      mcpArgs: ["mcp"],
+      mcpArgs: STANDALONE_MCP_ARGS,
       mcpEnv: { ...CUA_ENV },
     };
   } else {
@@ -479,6 +519,7 @@ export async function stopCua({ restarting = false } = {}) {
 /** Starts computer control again on macOS and Windows; on macOS that asks for the permissions it lacks. One restart at a
  * time; a later explicit Stop (or quit) cancels it. */
 function restartCua() {
+  if (macPermissionPromptsDisabled()) return Promise.resolve(permissionPromptsDisabledStatus());
   const platformLabel = process.platform === "darwin" ? "macOS" : "Windows";
   macRetry ??= (async () => {
     try {
@@ -486,7 +527,7 @@ function restartCua() {
       const generation = lifecycleGeneration;
       await stopping;
       if (generation !== lifecycleGeneration) throw new Error("Computer use restart cancelled");
-      const connection = await startCua();
+      const connection = await startCua({ askPermissions: true });
       const ready = connection?.mode === "embedded" || connection?.mode === "standalone";
       return {
         enabled: ready,
@@ -524,6 +565,20 @@ export async function requestComputerUse() {
 export function registerCuaIpc() {
   ipcMain.handle("cua:connection", localOnly("cua:connection", () => connectionStore.get()));
   ipcMain.handle("cua:permissions", localOnly("cua:permissions", () => cuaPermissionsStatus()));
+  ipcMain.handle("cua:permission-prompts-get", localOnly("cua:permission-prompts-get", () => ({
+    disabled: macPermissionPromptsDisabled(),
+  })));
+  ipcMain.handle("cua:permission-prompts-set", localOnly("cua:permission-prompts-set", async (_event, disabled) => {
+    if (process.platform !== "darwin") return { disabled: false };
+    const next = macPermissionPrompts.setDisabled(disabled === true);
+    if (next) {
+      await stopCua();
+      persistAndNotify(permissionPromptsDisabledConnection());
+    } else {
+      await startCua();
+    }
+    return { disabled: next };
+  }));
   ipcMain.handle("cua:linux-status", localOnly("cua:linux-status", async () =>
     process.platform === "linux"
       ? (await ensureLinuxRuntime()).getStatus()

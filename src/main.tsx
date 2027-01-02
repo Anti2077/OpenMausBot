@@ -1,8 +1,9 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import {
-  previewBrowserSignIn, readSessionState, rememberTeamSignIn, takeBrowserSignInFromLocation, takePairingCodeFromLocation, takeInvitedEmailFromLocation,
+  previewBrowserSignIn, rememberTeamSignIn, takeBrowserSignInFromLocation, takePairingCodeFromLocation, takeInvitedEmailFromLocation,
 } from "./lib/session";
+import { readSharedSessionState } from "./lib/shared-session";
 import { bootstrapBrand, productName } from "./lib/brand";
 import { t } from "./lib/i18n";
 import { loadPageLanguage } from "./lib/language-preference";
@@ -20,6 +21,7 @@ import { HomeScreen, SignedOutAtHome } from "./components/HomeScreen";
 import { PageBoundary } from "./components/PageBoundary";
 import { PageFrame } from "./components/PageFrameBar";
 import { endedBeforeReload, forgetEndedSession } from "./lib/session-ended";
+import { forgetCachedInventory } from "./lib/connected-apps-cache";
 import { signInGateShown } from "./lib/sign-in-gate";
 import { startDesktopLaunchMarks } from "./lib/launch-marks";
 import { serverFetch } from "./lib/relay-server";
@@ -69,8 +71,9 @@ async function chooseRoot(): Promise<React.ReactNode> {
     }
     return framed(<PairPage initialCode={takePairingCodeFromLocation()} initialEmail={takeInvitedEmailFromLocation()} />);
   }
-  const session = await readSessionState();
+  const session = await readSharedSessionState();
   if (session.kind === "unauthenticated") {
+    forgetCachedInventory();
     if (session.errorKey === "serverError.auth.teamLeft" || session.error === TEAM_LEFT_REFUSAL) {
       signInGateShown("team_left");
       return framed(<TeamLeftPage team={await teamName()} />);
@@ -107,6 +110,25 @@ async function chooseRoot(): Promise<React.ReactNode> {
 
 // The window is named before the brand file is asked for: the answer only ever renames it.
 document.title = productName();
-void Promise.all([bootstrapBrand(), chooseRoot(), pageLanguage]).then(([, root]) => {
-  createRoot(document.getElementById("root")!).render(<StrictMode><PageBoundary>{root}</PageBoundary></StrictMode>);
+const root = createRoot(document.getElementById("root")!);
+function draw(page: React.ReactNode) {
+  root.render(<StrictMode><PageBoundary frameError={framed}>{page}</PageBoundary></StrictMode>);
+}
+
+function startupNotice(failed: boolean) {
+  draw(framed(
+    <main className="flex min-h-screen flex-col items-center justify-center gap-3 bg-app p-6 text-center text-sm text-ink">
+      <p role={failed ? "alert" : "status"}>{t(failed ? "page.broken.title" : "cloudWork.longer")}</p>
+      <button type="button" className="ui-button" onClick={() => location.reload()}>{t("page.broken.reload")}</button>
+    </main>
+  ));
+}
+
+const slowStart = setTimeout(() => startupNotice(false), 8_000);
+void Promise.all([bootstrapBrand(), chooseRoot()]).then(([, page]) => {
+  clearTimeout(slowStart);
+  draw(page);
+}, () => {
+  clearTimeout(slowStart);
+  startupNotice(true);
 });

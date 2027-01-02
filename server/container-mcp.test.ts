@@ -1,3 +1,6 @@
+import { createServer } from "node:http";
+import { createInterface } from "node:readline";
+import { existsSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -5,7 +8,11 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { CONTAINER, CUA_EXECUTABLE, CUA_SOCKET } from "./container-computer.ts";
+import { readBody, json } from "./harness/http.ts";
+import { takesAsked } from "./host/computer-call-gate.ts";
+import { createComputerJournalRoutes } from "./routes/computer-journal.ts";
+import { createBurgerDesk } from "./skill-burger/desk.ts";
+import { CONTAINER, CUA_DRIVER_VERSION, CUA_EXECUTABLE, CUA_SOCKET } from "./container-computer.ts";
 import { omittedFromErrorNote } from "./mcp-error-result.ts";
 
 const temporary: string[] = [];
@@ -19,6 +26,162 @@ afterEach(async () => {
 const posixOnly = describe.skipIf(process.platform === "win32");
 
 posixOnly("Local VM Cua MCP bridge", () => {
+  it.each(["ready", "version", "schema", "takeover"])("validates the live driver before acting (%s)", async (mode) => {
+    const bin = await mkdtemp(join(tmpdir(), "openmausbot-verify-"));
+    temporary.push(bin);
+    const marker = join(bin, "acted");
+    await writeFile(join(bin, "docker"), `#!/usr/bin/env node
+const fs = require("node:fs");
+const data = JSON.parse(fs.readFileSync(process.env.MANIFEST, "utf8"));
+if (process.env.MODE === "version") data.initialize.serverInfo.version = "wrong";
+if (process.env.MODE === "schema") data.list.tools[0].inputSchema = {};
+require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+  const { id, method } = JSON.parse(line);
+  if (method === "tools/call") fs.appendFileSync(process.env.MARKER, "call");
+  if (id != null) console.log(JSON.stringify({ jsonrpc: "2.0", id,
+    result: method === "initialize" ? data.initialize : method === "tools/list" ? data.list : { content: [] } }));
+});\n`, { mode: 0o700 });
+    let checks = 0;
+    const control = createServer((_req, res) => {
+      checks++;
+      res.end(JSON.stringify({ held: false, helpOpen: false, takeSequence: mode === "takeover" ? checks : 0 }));
+    });
+    try {
+      await new Promise<void>((resolve) => control.listen(0, "127.0.0.1", resolve));
+      const address = control.address();
+      if (!address || typeof address === "string") throw new Error("No control endpoint");
+      const child = spawn(process.execPath, [
+        fileURLToPath(new URL("./container-mcp.ts", import.meta.url)), "docker", CONTAINER, CUA_SOCKET,
+      ], { env: { ...process.env, OMB_EXTRA_PATH: bin, MODE: mode, MARKER: marker, OMB_VM_DISCOVERY: CUA_DRIVER_VERSION,
+        MANIFEST: fileURLToPath(new URL("./local-vm-discovery.json", import.meta.url)),
+        OMB_CONTROL_URL: "http://127.0.0.1:" + address.port, OMB_CONTROL_TOKEN: "fixture" } });
+      const lines: string[] = [];
+      child.stdout.on("data", (chunk) => lines.push(String(chunk)));
+      const closed = new Promise((resolve, reject) => {
+        child.once("close", resolve);
+        child.once("error", reject);
+      });
+      child.stdout.on("data", () => { if (lines.join("").includes('"id":3')) child.stdin.end(); });
+      child.stdin.write([
+        { id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } } },
+        { method: "notifications/initialized" },
+        { id: 2, method: "tools/list" },
+        { id: 3, method: "tools/call", params: { name: "list_windows", arguments: {} } },
+      ].map((frame) => JSON.stringify({ jsonrpc: "2.0", ...frame })).join("\n") + "\n");
+      expect(await closed).toBe(0);
+      expect(existsSync(marker)).toBe(mode === "ready");
+      const response = JSON.parse(lines.join("").trim().split("\n").at(-1)!);
+      expect(response.id).toBe(3);
+      expect(Boolean(response.result.isError)).toBe(mode !== "ready");
+      expect(checks).toBe(mode === "version" || mode === "schema" ? 1 : 2);
+    } finally {
+      control.close();
+    }
+  });
+  it("records each call once, in its own turn, when one hangs into the next turn, and none that was stopped", async () => {
+    const bin = await mkdtemp(join(tmpdir(), "openmausbot-turns-"));
+    temporary.push(bin);
+    await writeFile(join(bin, "docker"), `#!/usr/bin/env node
+require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, params } = JSON.parse(line);
+  if (id != null && params?.name !== "hang") console.log(JSON.stringify({ jsonrpc: "2.0", id, result: { content: [] } }));
+});
+`, { mode: 0o700 });
+    const desk = createBurgerDesk({ enabled: () => true });
+    let checked = 0;
+    let stopped = false;
+    let turn = { botId: "b", threadId: "t", generation: "g1", kind: "computer", turnStartedAt: Date.now() };
+    const begin = async (generation: string) => {
+      turn = { ...turn, generation, turnStartedAt: Date.now() };
+      await expect.poll(() => Date.now()).toBeGreaterThan(turn.turnStartedAt);
+    };
+    const app = createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://localhost");
+      const capability = turn;
+      if (req.method === "POST") {
+        const route = createComputerJournalRoutes({ capability, desk, enabled: () => false, record: () => {}, readBody: () => readBody(req) });
+        void route({ req, res, url, path: url.pathname, method: "POST", json } as never);
+        return;
+      }
+      if (url.searchParams.has("running")) return json(res, 200, { standing: stopped ? "ended" : "on" });
+      checked++;
+      if (takesAsked(url.searchParams)[0] === undefined) desk.gateChecked(capability);
+      json(res, 200, { held: false, helpOpen: false, takeSequence: 0, turn: capability.turnStartedAt });
+    });
+    await new Promise<void>((settle) => app.listen(0, "127.0.0.1", settle));
+    const { port } = app.address() as { port: number };
+    const child = spawn(process.execPath, [fileURLToPath(new URL("./container-mcp.ts", import.meta.url)), "docker", CONTAINER, CUA_SOCKET], {
+      env: { ...process.env, OMB_EXTRA_PATH: bin, OMB_COMPUTER_JOURNAL: "desk", OMB_CONTROL_URL: `http://127.0.0.1:${port}/control`, OMB_CONTROL_TOKEN: "fixture" },
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+    try {
+      const answered = new Set<number>();
+      createInterface({ input: child.stdout }).on("line", (line) => answered.add(JSON.parse(line).id));
+      const act = (id: number, name: string) => child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: {} } }) + "\n");
+      const finished = () => {
+        desk.settled("t", "ask", new Set([turn.generation]));
+        const kept = desk.snapshot("t")!;
+        return { complete: kept.complete, calls: kept.calls.map((call) => call.tool) };
+      };
+      act(1, "look");
+      await expect.poll(() => answered.has(1), { timeout: 15_000 }).toBe(true);
+      act(2, "hang");
+      await expect.poll(() => checked).toBe(2);
+      expect(finished()).toEqual({ complete: false, calls: ["look"] });
+
+      await begin("g2");
+      act(3, "press");
+      act(4, "look");
+      await expect.poll(() => [2, 3, 4].every((id) => answered.has(id)), { timeout: 15_000 }).toBe(true);
+      expect(finished()).toEqual({ complete: true, calls: ["press", "look"] });
+
+      await begin("g3");
+      act(5, "press");
+      await expect.poll(() => answered.has(5), { timeout: 15_000 }).toBe(true);
+      expect(finished()).toEqual({ complete: true, calls: ["press"] });
+
+      await begin("g4");
+      act(6, "look");
+      await expect.poll(() => answered.has(6), { timeout: 15_000 }).toBe(true);
+      stopped = true;
+      act(7, "hang");
+      await expect.poll(() => answered.has(7), { timeout: 15_000 }).toBe(true);
+      expect(finished()).toEqual({ complete: false, calls: ["look"] });
+    } finally {
+      child.kill();
+      app.close();
+    }
+  });
+  it("lists the pinned driver without spawning the stopped runtime", async () => {
+    const bin = await mkdtemp(join(tmpdir(), "openmausbot-cold-"));
+    temporary.push(bin);
+    const marker = join(bin, "started");
+    await writeFile(join(bin, "docker"), '#!/bin/sh\ntouch "$MARKER"\nexit 1\n', { mode: 0o700 });
+    const child = spawn(process.execPath, [
+      fileURLToPath(new URL("./container-mcp.ts", import.meta.url)), "docker", CONTAINER, CUA_SOCKET,
+    ], { env: { ...process.env, OMB_EXTRA_PATH: bin, MARKER: marker, OMB_VM_DISCOVERY: CUA_DRIVER_VERSION,
+      OMB_CONTROL_URL: "http://127.0.0.1:9", OMB_CONTROL_TOKEN: "fixture" } });
+    const lines: string[] = [];
+    child.stdout.on("data", (chunk) => lines.push(String(chunk)));
+    const closed = new Promise((resolve, reject) => {
+      child.once("close", resolve);
+      child.once("error", reject);
+    });
+    child.stdout.on("data", () => { if (lines.join("").includes('"id":3')) child.stdin.end(); });
+    child.stdin.write([
+      { id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } } },
+      { method: "notifications/initialized" },
+      { id: 2, method: "tools/list" },
+      { id: 3, method: "tools/call", params: { name: "list_windows", arguments: {} } },
+    ].map((frame) => JSON.stringify({ jsonrpc: "2.0", ...frame })).join("\n") + "\n");
+    expect(await closed).toBe(0);
+    expect(existsSync(marker)).toBe(false);
+    const [init, list, blocked] = lines.join("").trim().split("\n").map((line) => JSON.parse(line));
+    expect(init.result.serverInfo.version).toBe(CUA_DRIVER_VERSION);
+    expect(list.result.tools.some((tool: {name: string}) => tool.name === "list_windows")).toBe(true);
+    expect(blocked.result.isError).toBe(true);
+  });
+
   it("passes MCP bytes unchanged to cua-driver mcp over the container runtime", async () => {
     const bin = await mkdtemp(join(tmpdir(), "openmausbot-container-mcp-"));
     temporary.push(bin);
@@ -30,7 +193,7 @@ posixOnly("Local VM Cua MCP bridge", () => {
     );
     await chmod(fakeDocker, 0o700);
 
-    const input = '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n';
+    const input = '{"jsonrpc":"2.0","id":1,"result":{"roots":[]}}\n';
     const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
       const child = spawn(
         process.execPath,
@@ -133,7 +296,8 @@ posixOnly("Local VM Cua MCP bridge", () => {
     child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
     child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
     const closed = new Promise((resolve, reject) => { child.on("error", reject); child.on("close", resolve); });
-    child.stdin.end(calls.join("\n") + "\n");
+    child.stdout.on("data", () => { if (stdout.trim().split("\n").length === calls.length) child.stdin.end(); });
+    child.stdin.write(calls.join("\n") + "\n");
     expect(await closed, stderr).toBe(0);
     const results = stdout.trim().split("\n").map((line) => JSON.parse(line));
     expect(results).toHaveLength(4);
@@ -183,7 +347,8 @@ posixOnly("Local VM Cua MCP bridge", () => {
       child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
       child.on("error", reject);
       child.on("close", (code) => resolve({ code, stdout, stderr }));
-      child.stdin.end(input);
+      child.stdout.on("data", () => { if (stdout.trim().split("\n").length === 2) child.stdin.end(); });
+      child.stdin.write(input);
     });
 
     expect(result.code, result.stderr).toBe(0);

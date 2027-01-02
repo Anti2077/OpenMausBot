@@ -355,7 +355,7 @@ describe("a message that tags @devs", () => {
   });
 });
 
-describe("with \"Share usage data and fetch website icons\" off", () => {
+describe("with \"Share usage data\" off", () => {
   it("sends nothing for @devs and says so plainly in the chat, with a link to the switch", async () => {
     const fx = fixture({ allowed: () => false, profileEmail: "ada@example.com" });
     fx.person("scout-main", "@devs the send button froze");
@@ -725,7 +725,12 @@ describe("closing the loop on a report", () => {
     await later(fx, STATUS_EVERY_MS);
     expect(fixedLines(fx)).toEqual([`notice: ${fixedLine("0.1.128")}`]);
     expect(fx.told).toEqual([{ threadId: "scout-main", text: fixedLine("0.1.128"), person: "p_bob_bob_bob_bob_bob_bob_bob" }]);
-    expect(fx.reports.note("scout-main", true)).toContain('("pictures never load")');
+    const prepared = fx.reports.prepareNote("scout-main", true);
+    expect(prepared.text).toContain('("pictures never load")');
+    // Uncommitted prepareNote leaves the fixed-report note available for the next ordinary turn.
+    expect(fx.reports.prepareNote("scout-main", true).text).toContain('("pictures never load")');
+    prepared.commit();
+    expect(fx.reports.note("scout-main", true)).toBe("");
     fx.stop();
   });
 });

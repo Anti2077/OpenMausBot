@@ -7,6 +7,7 @@ import { createCloudAccountClient } from "./cloud-account.mjs";
 import { CLOUD_HOME_NAME, cloudHomeConnectUrl, cloudPlanDisk, cloudUnreachableText, isCloudHomeEntry, parseCloudCredit, parseCloudOffer, parseCloudPower, parseCloudPurchase, parseCloudSummary, parseCloudTeams, teamRoleLabel, CLOUD_TEAM_ROLES, parseCloudTrial, parsePairingGrant, parsePublicOffer, rememberedCloudHome, savedCloudHomeOrigin, withCloudHome, withoutTrial } from "./cloud-home.mjs";
 import environments from "./environments.cjs";
 import { handSaved } from "./own-home-main.mjs";
+import { samePlaceAlreadyShown } from "./place-switch.mjs";
 import { homeLook, withoutOldCloudHome } from "./cloud-list.mjs";
 import nativeText from "./native-text.cjs";
 import { pairingPageUrl, parseServerInput } from "./server-address.mjs";
@@ -18,6 +19,8 @@ const code = "ABCD-EFGH-JK23";
 test("the Admin says whether this account may move to its Cloud, and when an ended Cloud it still holds is deleted", () => {
   assert.deepEqual(parseCloudSummary({ state: "ready", origin, moves: true }), { status: "ready", origin, moves: true });
   assert.deepEqual(parseCloudSummary({ state: "ready", origin, moves: "yes" }), { status: "ready", origin });
+  assert.deepEqual(parseCloudSummary({ state: "ready", origin, botMoves: true }), { status: "ready", origin, botMoves: true }, "single bots only");
+  assert.deepEqual(parseCloudSummary({ state: "ready", origin, botMoves: "yes" }), { status: "ready", origin });
   assert.deepEqual(parseCloudSummary({ state: "stopped", hold: { until: NOW + 86_400_000 } }), { status: "stopped", hold: { until: NOW + 86_400_000 } });
   assert.deepEqual(parseCloudSummary({ state: "stopped", hold: { until: "soon" } }), { status: "stopped" });
 });
@@ -459,6 +462,7 @@ test("the Server menu opens My Cloud through the Cloud's own connection, never a
     homeWindow: { cloudOrigin: () => null, asking: () => false, cancel: () => {} }, cleanWorkspace: { profile: () => null }, showHome: async (options) => { calls.push(options ? `home:${JSON.stringify(options)}` : "home"); },
     homePlaces: { remember: (place) => calls.push(`remember:${JSON.stringify(place)}`) },
     runningDataDir: "/data", desktopDataDir: () => "/data", placeSwitch: { replacing: () => false, before: () => null },
+    mainWindow: { isDestroyed: () => false }, pageOf: () => "local", senderIsLocal: ({ sender }) => sender === "local", samePlaceAlreadyShown,
     handSaved, serverOpens: async (place) => { calls.push(`look:${place.id}`); return answers; }, session: { defaultSession: { fetch: async () => null } }, dialog: {},
   });
   let answers = true;
@@ -505,6 +509,11 @@ test("the Server menu opens My Cloud through the Cloud's own connection, never a
   // That screen is this computer's own page: This computer is already the Server menu's choice, and still leaves it.
   calls.length = 0; await context.switchEnvironment(environments.LOCAL_ID);
   assert.deepEqual(calls, [], "nothing asked for: choosing the server shown changes nothing");
+  context.pageOf = () => "remote";
+  calls.length = 0; await context.switchEnvironment(environments.LOCAL_ID);
+  assert.deepEqual(calls.slice(0, 2), ["remember:null", "active:local"]);
+  assert.match(calls[2], /^navigate:/);
+  context.pageOf = () => "local";
   context.homeWindow = { cloudOrigin: () => null, asking: () => true, cancel: () => {} };
   calls.length = 0; await context.switchEnvironment(environments.LOCAL_ID);
   assert.deepEqual(calls.slice(0, 2), ["remember:null", `active:${environments.LOCAL_ID}`]);

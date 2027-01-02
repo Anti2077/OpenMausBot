@@ -31,7 +31,7 @@ function world() {
   const engines: Array<TodaySources["engines"][number]> = [];
   const sources = (): TodaySources => ({
     bots: store.bots, groups: store.groups, engines, parked,
-    activePath: (threadId) => store.activePath(threadId),
+    activePathBackTo: (threadId, messageIds) => store.activePathBackTo(threadId, messageIds),
     routines: { listRoutines: () => routineList, listRuns: () => runs },
   });
   const say = (threadId: string, message: Omit<Message, "id" | "at"> & { at: number }) => store.appendMessage(threadId, message);
@@ -201,6 +201,13 @@ describe("needs you", () => {
     w.engines.push({ instanceId: "grok", snapshot: { state: "available", authenticated: false } }, { instanceId: "claude", snapshot: { state: "available" } });
     return { ...w, rex, zed, lou, zedTask, parkedTask };
   }
+
+  it("a plan's empty Claude credit is its limit, in the relay's words, never a sign-out or a trial's", () => {
+    const w = world(), usedUp = "Your $20 of Claude credit for this month is used up. It renews on 21 Jan.";
+    w.fail(w.atlas.threadId, at(9), usedUp, { setup: true, trialCredit: "used_up" });
+    const { needsYou } = todayReport(w.sources(), ADMIN, MIDNIGHT, NOW);
+    expect(needsYou).toMatchObject([{ kind: "usage-limit", text: expect.stringContaining("It renews on 21 Jan.") }]);
+  });
 
   it("lists only what the person can fix, each once, most blocking first", () => {
     const w = blocked();

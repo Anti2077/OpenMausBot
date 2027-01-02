@@ -6,9 +6,8 @@ import { t } from "@/lib/i18n";
 import { useStoreDispatch, useStoreSelector } from "@/state/store-select";
 
 import { loadAppCards } from "./bot-settings/useBotApps";
-import { preloadConnectedApps } from "@/lib/connected-apps";
+import { onConnectedAppsRead, preloadConnectedApps } from "@/lib/connected-apps";
 import { bundledLogo } from "@/lib/app-marks";
-import { useRemoteIcons } from "@/lib/privacy-switches";
 import { AppMark, LetterTile, remoteIconSources, type ToolkitCard } from "./ServiceIcon";
 import { SIMPLE_TOP_BUTTON } from "./SidebarSimpleTop";
 
@@ -38,22 +37,25 @@ function useSidebarApps(): SidebarApps {
   useEffect(() => {
     if (pluginsOpen) return;
     let alive = true;
-    void preloadConnectedApps()
-      .then(async (inventory) => {
-        const connected = Object.entries(inventory.services).filter(([, status]) => status.connected).map(([slug]) => slug).sort();
-        const cards = connected.length > 0 ? await loadAppCards() : new Map<string, AppFace>();
-        if (alive) setApps({ faces: appFaces(connected, cards), connected: connected.length > 0 });
-      })
-      .catch(() => {});
-    return () => { alive = false; };
+    const read = () => {
+      void preloadConnectedApps()
+        .then(async (inventory) => {
+          const connected = Object.entries(inventory.services).filter(([, status]) => status.connected).map(([slug]) => slug).sort();
+          const cards = connected.length > 0 ? await loadAppCards() : new Map<string, AppFace>();
+          if (alive) setApps({ faces: appFaces(connected, cards), connected: connected.length > 0 });
+        })
+        .catch(() => {});
+    };
+    read();
+    const stop = onConnectedAppsRead(read);
+    return () => { alive = false; stop(); };
   }, [pluginsOpen]);
   return apps;
 }
 
 function AppFaceIcon({ face, className }: { face: AppFace; className?: string }) {
-  const remote = useRemoteIcons();
   const logo = bundledLogo(face);
-  const sources = remoteIconSources(face, remote);
+  const sources = remoteIconSources(face);
   const [failed, setFailed] = useState(0);
   const src = sources[failed];
   return (

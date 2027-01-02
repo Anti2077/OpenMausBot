@@ -38,7 +38,7 @@ export function personWait(row: WaitRow): PersonWait | null {
   }
   if (row.kind === "connector") {
     if (!connector || connector.status === "connected" || connector.dismissed || connector.superseded || connector.resumed || connector.stopped) return null;
-    return connector.resumeKey.startsWith(FIRST_HOUR_OFFER_KEY) ? null : { ...own, kind: "connect", label: connector.label };
+    return connector.signedOut || connector.resumeKey.startsWith(FIRST_HOUR_OFFER_KEY) ? null : { ...own, kind: "connect", label: connector.label };
   }
   if (row.kind !== "options" || row.inbox || card?.quotaSwitch || card?.teamMemoryRequest || card?.autoApplied) return null;
   const kind = liveCardKind(card);
@@ -59,7 +59,7 @@ export function openPersonWait(path: readonly WaitRow[], skip?: ReadonlySet<stri
 export const outlivesTurn = (wait: Pick<PersonWait, "kind">): boolean => wait.kind !== "approval";
 
 type SpokenRow = Pick<WireMessage, "role" | "peerAsk" | "relayed" | "via" | "automated" | "replyToId">;
-type PathRow = WaitRow & SpokenRow & Pick<WireMessage, "text" | "turnSucceeded" | "digest">;
+export type PathRow = WaitRow & SpokenRow & Pick<WireMessage, "text" | "turnSucceeded" | "digest">;
 
 /** A line the person wrote themselves, not one another bot, a relay, the API or an automation put in the conversation. */
 export const personWrote = (row: SpokenRow): boolean =>

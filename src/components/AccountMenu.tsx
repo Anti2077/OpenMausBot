@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Check, LogOut, Plus, UserRound, X } from "lucide-react";
 import type { AccountsSheetRequest, AccountsView, AccountSwitchResult, RailOpenResult } from "../../electron/cloud-account.mjs";
 import { cn } from "@/lib/cn";
-import { blockedProblem, type CloudSignInPhase } from "@/lib/cloud-plan";
+import { blockedProblem, startProblem, type CloudSignInPhase } from "@/lib/cloud-plan";
 import { t } from "@/lib/i18n";
 import { usePlaces } from "@/lib/places";
 import { CLOSE, Heading, PRIMARY, QUIET, SCREEN, SHEET } from "./cloud-buy/parts";
@@ -64,18 +64,12 @@ export function useAccounts(): AccountsAccess & { sheet: { email: string | null;
   return {
     view: own ? view : null,
     openSheet: !own && offered && remote ? () => { void remote.open().catch(() => {}); } : null,
-    noRail: !places.beside && !places.places.length,
+    noRail: !places.beside,
     signOut: (id) => { void bridge?.signOut(id).then((result) => { setView(result.view); const note = switchNote(result); if (note) setSheet({ email: null, note }); }).catch(() => setSheet({ email: null, note: t("accounts.failed") })); },
     add: (email) => setSheet({ email: email ?? "", note: null }),
     sheet,
     closeSheet: () => setSheet(null),
   };
-}
-
-/** The You menu's row for the MausBot Cloud page, on this app's own page: Sign in while nobody is signed in here, so whoever was
- * told to sign in finds the words. Any other page knows nothing of who is signed in. */
-export function cloudRowLabel(view: AccountsView | null): string {
-  return t(view && !view.active ? "accounts.signIn" : "settings.section.cloudAccount");
 }
 
 /** The You menu's last rows: who is signed in here and Sign out. The other accounts are on the rail, and so is Add another account,
@@ -119,12 +113,12 @@ function AddAccount({ start, onDone, onBack }: { start: string; onDone: (note: s
     return () => clearInterval(timer);
   }, [resendAt]);
   useEffect(() => () => { void bridge?.addCancel().catch(() => {}); }, [bridge]);
-  const send = () => {
+  const send = (to = email) => {
     if (busy || !bridge) return;
     setBusy(true);
-    void bridge.addStart(email).then((result) => {
+    void bridge.addStart(to).then((result) => {
       if (result.outcome === "sent") { setPhase({ step: "code", intent: false, email: result.email, resendAt: result.resendAt, problem: null, triesLeft: null, ...(result.signupOpen === false ? { signupOpen: false } : {}) }); setCode(""); }
-      else setPhase({ step: "email", intent: false, problem: result.outcome === "blocked" ? blockedProblem(result) : result.outcome });
+      else setPhase({ step: "email", intent: false, ...startProblem(result) });
     }, () => setPhase({ step: "email", intent: false, problem: "failed" })).finally(() => setBusy(false));
   };
   const verify = (digits: string) => {
@@ -159,10 +153,10 @@ function AddAccount({ start, onDone, onBack }: { start: string; onDone: (note: s
     <Heading title={t("accounts.browserTitle")} sub={t("accounts.browserBody")} />
     <button type="button" className={QUIET} onClick={() => { void bridge?.addReopen().catch(() => {}); }}>{t("accounts.browserOpen")}</button>
   </div>;
-  return <SignInScreen phase={phase} email={email} code={code} profileEmail={null} busy={busy} now={now} onBack={onBack} onEmail={setEmail} onSend={send}
+  return <SignInScreen phase={phase} email={email} code={code} profileEmail={null} busy={busy} now={now} onBack={onBack} onEmail={(value) => { setEmail(value); if (phase.step === "email" && phase.problem === "check-email") setPhase(EMAIL_STEP); }} onSend={() => send()} onSuggestion={(suggested) => { setEmail(suggested); send(suggested); }}
     onChangeEmail={() => { setPhase(EMAIL_STEP); void bridge?.addCancel().catch(() => {}); }}
     onCode={(value) => { const digits = codeDigits(value); setCode(digits); if (digits.length === 8 && !busy) verify(digits); }}
-    onResend={send} onBrowser={() => { setBusy(true); void bridge?.addBrowser().then((result) => { if (result.outcome === "browser") setBrowser(true); else setPhase({ step: "email", intent: false, problem: "failed" }); }, () => setPhase({ step: "email", intent: false, problem: "failed" })).finally(() => setBusy(false)); }} />;
+    onResend={() => send()} onBrowser={() => { setBusy(true); void bridge?.addBrowser().then((result) => { if (result.outcome === "browser") setBrowser(true); else setPhase({ step: "email", intent: false, problem: result.outcome }); }, () => setPhase({ step: "email", intent: false, problem: "failed" })).finally(() => setBusy(false)); }} />;
 }
 
 /** Over any place's page, on the rail's own page, or over this computer's: who is signed in here and Sign out, or a plain line
@@ -199,6 +193,8 @@ export function AccountsSheet({ onClose, adding = null, note: given = null }: { 
           {active && !given && <p data-accounts-active className="truncate text-[14px] text-ink" title={active.email}>{t("accounts.heading")} {active.email}</p>}
           {note && <p role="status" data-accounts-note className="text-[13px] leading-5 text-ink-secondary">{note}</p>}
           {active && !given && <button type="button" data-accounts-sign-out className={PRIMARY} onClick={() => signOut(active.id)}>{t("accounts.signOut")}</button>}
+          {/* Signed out (a server's page has no other sign-in): the sheet would be an empty pill without a way in. */}
+          {view !== null && !active && <button type="button" data-accounts-sign-in className={PRIMARY} onClick={() => setAdd("")}>{t("accounts.signIn")}</button>}
         </div>}
     </div>
   </div></Layer>;

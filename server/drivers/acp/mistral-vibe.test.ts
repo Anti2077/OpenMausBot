@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,7 +9,8 @@ import type { ProviderInstance } from "../../contracts.ts";
 import { removeTempDir } from "../../testing/cleanup.ts";
 import { recordEvents, type EventRecorder } from "../../testing/events.ts";
 import { BUILT_IN_DRIVERS } from "../builtIn.ts";
-import { keychain, MistralVibeAgentDriver, removeMistralVibeSignIn, resolveMistralVibeModels, vibeSignedIn } from "./mistral-vibe.ts";
+import { AcpBrowserAuth } from "./browser-auth.ts";
+import { keychain, MistralVibeAgentDriver, mistralVibeSupport, MISTRAL_VIBE_MODELS, removeMistralVibeSignIn, resolveMistralVibeModels, vibeSignedIn } from "./mistral-vibe.ts";
 
 const FAKE_CLI = join(dirname(fileURLToPath(import.meta.url)), "../../testing/fake-acp-cli.ts");
 const MODELS = "mistral-medium-3.5,zai-glm-5-3-flash,Mistral Large,Codestral";
@@ -74,6 +75,61 @@ describe("Mistral (Vibe) ACP driver", () => {
     expect(vibeSignedIn({ VIBE_HOME: join(scratch, "absent"), MISTRAL_API_KEY: "fixture-key" }, probe)).toBe(true);
   });
 
+  function oidcHome() {
+    const home = join(scratch, "vibe-home");
+    mkdirSync(home, { recursive: true });
+    writeFileSync(join(home, "auth_mechanism.json"), JSON.stringify({ version: 1, mechanism: "oidc" }));
+    return home;
+  }
+
+  it("reads Vibe's OIDC status without a whoami cache or a model session, and defers sign-out to Vibe", async () => {
+    oidcHome();
+    const { instance } = await create({
+      FAKE_ACP_VIBE_STATUS: JSON.stringify({ authenticated: true, signOutAvailable: true }),
+      VIBE_AUTH_MECHANISM: "ignored",
+    });
+    const methods = () => JSON.parse(readFileSync(join(scratch, "rpc.json"), "utf8"));
+    expect(await instance.snapshot()).toMatchObject({ state: "available", authenticated: true });
+    expect(methods()).toEqual(["initialize", "_auth/status"]);
+    await expect(instance.signOut!()).rejects.toThrow("Sign out in Mistral Vibe");
+    expect(methods()).toEqual(["initialize", "_auth/status"]);
+  });
+
+  it.each([false, "true", null])("does not let a stale cache overrule OIDC status %j", async (authenticated) => {
+    writeFileSync(join(oidcHome(), "whoami_cache.json"), JSON.stringify({ customer_id: "old" }));
+    const { instance } = await create({ FAKE_ACP_VIBE_STATUS: JSON.stringify({ authenticated }) });
+    expect(await instance.snapshot()).toMatchObject({ authenticated: false });
+  });
+
+  it("does not treat a rejected status method as a login", async () => {
+    oidcHome();
+    const failure = join(scratch, "unsupported.json");
+    writeFileSync(failure, JSON.stringify({ code: -32601, message: "not supported" }));
+    const { instance } = await create({ FAKE_ACP_RPC_FAILURE_FILE: failure, FAKE_ACP_RPC_FAILURE_METHOD: "_auth/status" });
+    expect(await instance.snapshot()).toMatchObject({ authenticated: false });
+  });
+
+  it.each([true, false])("checks the OIDC session before first-chat browser sign-in (authenticated: %j)", async (authenticated) => {
+    oidcHome();
+    const rpc = join(scratch, "rpc.jsonl");
+    const { instance, recorder } = await create({
+      FAKE_ACP_VIBE_STATUS: JSON.stringify({ authenticated }), FAKE_ACP_RPC_APPEND_FILE: rpc,
+    });
+    const { turnId } = await instance.adapter.sendTurn({ threadId: "oidc", text: "hello", approvalMode: "ask" });
+    await recorder.until((event) => event.type === "turn.completed" && event.turnId === turnId);
+    const methods = readFileSync(rpc, "utf8").trim().split("\n").map((row) => JSON.parse(row).method);
+    expect(methods).toContain("_auth/status");
+    expect(methods.includes("authenticate")).toBe(!authenticated);
+    expect(methods).toContain("session/prompt");
+  });
+
+  it("does not start a browser login for background memory on an OIDC profile", async () => {
+    writeFileSync(join(oidcHome(), "whoami_cache.json"), JSON.stringify({ customer_id: "old" }));
+    const { instance } = await create({ FAKE_ACP_TEXT_REPLY: "[]" });
+    expect(await instance.generateMemoryText!("hello")).toBe("[]");
+    expect(JSON.parse(readFileSync(join(scratch, "rpc.json"), "utf8"))).not.toContain("authenticate");
+  });
+
   it("reports a pasted key as an API-key account and keeps sign-out from removing the CLI's own sign-in", async () => {
     const home = join(scratch, "vibe-home");
     mkdirSync(home, { recursive: true });
@@ -113,6 +169,12 @@ describe("Mistral (Vibe) ACP driver", () => {
     expect(catalog.options.map((option) => option.id)).toEqual(MODELS.split(","));
     expect(JSON.parse(readFileSync(rpc, "utf8"))).not.toContain("session/set_config_option");
     expect(JSON.parse(readFileSync(dump, "utf8")).argv).toEqual([]);
+  });
+
+  it("ships a stock catalog matching the current vibe-acp defaults", () => {
+    expect(MISTRAL_VIBE_MODELS.default).toBe("mistral-large-4-0");
+    expect(MISTRAL_VIBE_MODELS.options.map((option) => option.id)).toContain("mistral-large-4-0");
+    expect(MISTRAL_VIBE_MODELS.options.map((option) => option.id)).not.toContain("mistral-medium-3.5");
   });
 
   it("starts nothing when the instance is created", async () => {
@@ -284,5 +346,45 @@ describe("Mistral (Vibe) ACP driver", () => {
       mkdirSync(join(blocked, ".env"), { recursive: true });
       await expect(removeMistralVibeSignIn({ VIBE_HOME: blocked })).rejects.toThrow();
     });
+  });
+
+  it("detects a replaced whoami_cache.json on re-auth without succeeding when another stale marker is deleted", async () => {
+    const home = join(scratch, "vibe-home");
+    mkdirSync(home, { recursive: true });
+    const cache = join(home, "whoami_cache.json");
+    const envFile = join(home, ".env");
+    writeFileSync(cache, JSON.stringify({ customer_id: "cus-old" }));
+    writeFileSync(envFile, "MISTRAL_API_KEY=old-key\n");
+    const pinned = new Date(Math.floor(Date.now() / 1000) * 1000);
+    utimesSync(cache, pinned, pinned);
+    const before = statSync(cache, { bigint: true });
+    const fakeSignin = join(dirname(fileURLToPath(import.meta.url)), "../../testing/fake-vibe-acp-signin.mjs");
+    const authMarker = join(scratch, "vibe-authenticating");
+    const auth = new AcpBrowserAuth({ ...mistralVibeSupport.browserSignIn!, args: [fakeSignin] }, {
+      cli: process.execPath,
+      environment: () => ({
+        ...process.env, HOME: scratch, VIBE_HOME: home,
+        VIBE_KEYCHAIN_SERVICE: "omb-test-no-such-entry", FAKE_VIBE_MODE: "never", FAKE_VIBE_AUTHENTICATING: authMarker,
+      }),
+      startupTimeoutMs: 30_000,
+    });
+    try {
+      const started = await auth.start();
+      expect(started.phase).toBe("waiting");
+      await expect.poll(() => existsSync(authMarker), { timeout: 10_000, interval: 25 }).toBe(true);
+      expect((await auth.get(started.flowId!)).phase).toBe("waiting");
+
+      rmSync(envFile, { force: true });
+      expect((await auth.get(started.flowId!)).phase).toBe("waiting");
+
+      writeFileSync(cache, JSON.stringify({ customer_id: "cus-new" }));
+      utimesSync(cache, pinned, pinned);
+      const after = statSync(cache, { bigint: true });
+      expect(after.size).toBe(before.size);
+      expect(after.mtimeNs).toBe(before.mtimeNs);
+      await expect.poll(async () => (await auth.get(started.flowId!)).phase, { timeout: 10_000, interval: 50 }).toBe("succeeded");
+    } finally {
+      await auth.dispose();
+    }
   });
 });

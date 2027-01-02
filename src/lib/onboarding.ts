@@ -24,6 +24,8 @@ export interface WelcomeViewer {
   cloudHome?: boolean;
   /** On a Team Cloud: the person's role there (owner, admin, member). */
   teamRole?: string;
+  /** On a Team Cloud: its own name, which the app calls it by. */
+  teamName?: string;
 }
 
 export const LOCAL_VIEWER: WelcomeViewer = { hosted: false, canSave: true };
@@ -37,13 +39,14 @@ export function spotlightsQuiet(viewer: WelcomeViewer | null): boolean {
 }
 
 export function welcomeViewer(session: unknown): WelcomeViewer {
-  const record = session && typeof session === "object" ? (session as { hosted?: unknown; scopes?: unknown; cloudHome?: unknown; team?: { role?: unknown } | null }) : {};
-  const teamRole = record.team?.role;
+  const record = session && typeof session === "object" ? (session as { hosted?: unknown; scopes?: unknown; cloudHome?: unknown; team?: { role?: unknown; name?: unknown } | null }) : {};
+  const teamRole = record.team?.role, teamName = record.team?.name;
   return {
     hosted: record.hosted === true,
     canSave: Array.isArray(record.scopes) ? record.scopes.includes("admin") : true,
     ...(record.cloudHome === true ? { cloudHome: true } : {}),
     ...(typeof teamRole === "string" ? { teamRole } : {}),
+    ...(typeof teamName === "string" && teamName.trim() ? { teamName: teamName.trim() } : {}),
   };
 }
 
@@ -130,6 +133,21 @@ export function welcomeFinishedThisLaunch(): boolean {
   } catch {
     return welcomeFinishedRemembered;
   }
+}
+
+export const GOAL_DEFERRED = "first-goal-later";
+export const GOAL_FINISHED = "first-goal-done";
+
+const GOAL_STARTED_KEY = "omb.onboarding.goalStarted";
+let startedGoal = false;
+
+export function markGoalStarted(): void {
+  startedGoal = true;
+  try { sessionStorage.setItem(GOAL_STARTED_KEY, "1"); } catch {}
+}
+
+export function goalStartedThisLaunch(): boolean {
+  try { return sessionStorage.getItem(GOAL_STARTED_KEY) === "1"; } catch { return startedGoal; }
 }
 
 export const DEFAULT_ADMIN_ORIGIN = "https://admin.openmausbot.com";
@@ -260,12 +278,13 @@ export function noEnginesDue(state: { connected: boolean; instances: ReadonlyArr
   return state.connected && state.instances.length > 0 && !state.instances.some(engineMaybeThere) && earlier.length === 0;
 }
 
-export function cloudSignInDue<Instance>(
+/** Credit that comes back by itself keeps the chats on screen: each failed turn there offers the sign-in. */
+export function cloudSignInDue<Instance extends { creditReturns?: boolean }>(
   viewer: WelcomeViewer | null,
   state: { connected: boolean; instances: readonly Instance[] },
   ready: (instance: Instance) => boolean,
 ): boolean {
-  return Boolean(viewer?.cloudHome && viewer.canSave) && state.connected && state.instances.length > 0 && !state.instances.some(ready);
+  return Boolean(viewer?.cloudHome && viewer.canSave) && state.connected && state.instances.length > 0 && !state.instances.some((instance) => instance.creditReturns || ready(instance));
 }
 
 

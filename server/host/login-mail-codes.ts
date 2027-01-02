@@ -88,7 +88,7 @@ export function createLoginMailCodes(deps: LoginMailCodesDeps) {
 
   function appBox(app: MailApp, reads: MailBodySession): CodeMailbox {
     if (app === "gmail") return { list: async (sinceMs) => (await reads.emails(sinceMs, LIST_LIMIT)).emails, body: (id) => reads.messageBody(id) };
-    return { list: (sinceMs) => reads.outlookEmails(sinceMs, LIST_LIMIT), body: (id) => reads.outlookBody(id) };
+    return { list: async (sinceMs) => (await reads.outlookEmails(sinceMs, LIST_LIMIT)).emails, body: (id) => reads.outlookBody(id) };
   }
 
   async function appBoxes(bot: Bot, turn: Turn, app: MailApp): Promise<CodeMailbox[]> {
@@ -110,7 +110,6 @@ export function createLoginMailCodes(deps: LoginMailCodesDeps) {
     const accounts: Array<string | undefined> = allowed ? active.filter((one) => allowed.includes(one.id)).slice(0, ACCOUNTS_PER_APP).map((one) => one.id)
       : active.length > 1 ? active.slice(0, ACCOUNTS_PER_APP).map((one) => one.id) : [undefined];
     return accounts.map((account) => appBox(app, createConnectedReads({
-      connected: async () => null,
       ...(account ? { accounts: async () => ({ [app]: account }) } : {}),
       relay: (payload, session, signal) => deps.composio.relayMcp(cfg, payload as never, session, undefined, signal, access),
     }).session()));

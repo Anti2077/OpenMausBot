@@ -20,11 +20,13 @@ export const ROUTINE_LINE = {
   "routines.server.part.checkedCalendarMailRuns": "your calendar, mail and other automations' results",
   "routines.server.limitWait": "Waiting for the AI's usage limit to reset; this run starts again at {resets}",
   "routines.server.retryAfter": "Starting again shortly after {why}: {failure}",
+  "routines.server.retryAfterStreamIdle": "The AI stopped answering. This run will try again shortly.",
   "routines.server.retryAfterRestart": "Starting again shortly after OpenMausBot restarted while it ran",
   "routines.server.backupAi": "Starting again on the backup AI: this bot's AI reached its usage limit",
   "routines.server.waitingToStart": "Waiting to start: {failure}",
   "routines.server.stillBusy": "Did not start: still busy after {minutes} minutes ({failure})",
   "routines.server.failedAfterRetry": "Failed after one automatic retry: {failure}",
+  "routines.server.failedAfterStreamIdleRetry": "The AI stopped answering during the automatic retry. Run the automation again to try once more.",
   "routines.server.signedOut": "This bot's AI is signed out. Sign in again in Settings → AI. The AI said: “{failure}”",
   "routines.server.part.stalled": "the AI stalled",
   "routines.server.part.rateLimited": "a rate limit",
@@ -34,6 +36,7 @@ export const ROUTINE_LINE = {
   "routines.server.busyTooLong": "Did not run: the bot was busy for more than {minutes} minutes",
   "routines.server.overLimit": "Stopped: this run ran longer than the {hours}-hour limit",
   "routines.server.overOwnLimit": "Stopped after reaching the {minutes}-minute run limit",
+  "routines.server.unanswered": "Stopped: nobody answered in its chat, and the next run was waiting",
   "routines.server.stopPending": "Its turn has not confirmed that it stopped. The next run waits for that, up to {minutes} minutes.",
   "routines.server.stopUnconfirmed": "Its turn never confirmed that it stopped, so the next run started without that.",
   "routines.server.skippedOne": "Skipped because {why}",
@@ -52,9 +55,11 @@ export const ROUTINE_LINE = {
   "routines.server.part.capServerMonth": "the monthly usage cap for all bots",
   "routines.server.part.capBotDay": "this bot’s daily usage cap",
   "routines.server.part.capBotMonth": "this bot’s monthly usage cap",
+  "routines.server.part.capCustomer": "this customer’s usage cap is reached",
   "routines.server.missedOne": "Missed because {why}",
   "routines.server.missedMany": "Missed {count} scheduled runs because {why}",
   "routines.server.missedTooLate": "Missed because {why} until more than {hours} hours after its time",
+  "routines.server.missedTooLateMinutes": "Missed because {why} until more than {minutes} minutes after its time",
   "routines.server.part.computerOff": "this computer was asleep or OpenMausBot was not running",
   "routines.server.part.cloudDown": "this Cloud was asleep or restarting",
   "routines.server.part.heldUp": "the scheduler was held up starting another run",
@@ -156,10 +161,13 @@ type Checked = RoutineTroubleCode & { checkTrouble?: string; wakeAt?: number; ch
 /** A check's result kept on its routine, a script's run with it; a script's `done` ends the routine. */
 export function applyCheckResult(routine: Checked, result: RoutineCheckResult, now: number): void {
   for (const field of ["wakeAt", "checkTrouble", "checkTroubleCode"] as const) delete routine[field];
+  const previous = routine.scriptRun?.result;
+  const scriptRun = result.script && !result.script.result && previous && previous !== "pending"
+    ? { ...result.script, result: previous } : result.script;
   Object.assign(routine, result.wakeAt === undefined ? {} : { wakeAt: result.wakeAt },
     result.trouble ? { checkTrouble: result.trouble.slice(0, 300), ...(result.troubleCode ? { checkTroubleCode: result.troubleCode } : {}) } : {},
     result.trouble || result.run ? {} : { checkedAt: now },
-    result.script ? { scriptRun: result.script } : {});
+    scriptRun ? { scriptRun } : {});
   if (result.done) Object.assign(routine, { enabled: false, nextRunAt: null, updatedAt: Math.max(now, (routine.updatedAt ?? 0) + 1) });
 }
 

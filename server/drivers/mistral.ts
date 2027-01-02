@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { ModelCatalog, ProviderDriver } from "../contracts.ts";
 import { operatorEnvKey } from "../credential-env.ts";
 import { createOpenAIChatRuntime } from "./openai-chat.ts";
+import { JSON_BODY_LIMIT_BYTES, readBoundedJson } from "./openai-chat-fetch.ts";
 
 const DEFAULT_URL = "https://api.mistral.ai/v1";
 const DEFAULT_MODELS: ModelCatalog = {
@@ -62,12 +63,11 @@ export const MistralDriver: ProviderDriver<MistralConfig> = {
     const withConfiguredModel = (options: ModelCatalog["options"]): ModelCatalog => {
       const preferred = config.model ?? DEFAULT_MODELS.default;
       if (config.model && !options.some((option) => option.id === config.model)) {
-        options = [{ id: config.model, label: config.model }, ...options];
+        options = [{ id: config.model, label: config.model, imageInput: false }, ...options];
       }
       return { default: options.some((option) => option.id === preferred) ? preferred : options[0].id, options };
     };
-    let catalog = withConfiguredModel(DEFAULT_MODELS.options);
-    let imageModels = new Set<string>();
+    let catalog = withConfiguredModel(DEFAULT_MODELS.options.map(option => ({ ...option, imageInput: false })));
     const refreshModels = async () => {
       if (!apiKey) return;
       try {
@@ -77,11 +77,10 @@ export const MistralDriver: ProviderDriver<MistralConfig> = {
           signal: AbortSignal.timeout(8_000),
         });
         if (!response.ok) return;
-        const json: unknown = await response.json();
+        const json: unknown = await readBoundedJson(response, JSON_BODY_LIMIT_BYTES);
         const rows = Array.isArray(json) ? json : z.object({ data: z.array(z.unknown()) }).parse(json).data;
         const options: ModelCatalog["options"] = [];
         const seen = new Set<string>();
-        const images = new Set<string>();
         for (const row of rows) {
           const parsed = modelCard.safeParse(row);
           if (!parsed.success || parsed.data.archived || parsed.data.capabilities?.completion_chat === false) continue;
@@ -89,14 +88,13 @@ export const MistralDriver: ProviderDriver<MistralConfig> = {
           for (const id of [card.id, ...(card.aliases ?? [])]) {
             if (!id.trim() || seen.has(id)) continue;
             seen.add(id);
-            if (card.capabilities?.vision) images.add(id);
             options.push({ id, label: id === card.id ? card.name?.trim() || id : id,
+              ...(!card.capabilities?.vision ? { imageInput: false as const } : {}),
               ...(card.max_context_length ? { contextWindow: card.max_context_length } : {}) });
           }
         }
         if (options.length) {
           catalog = withConfiguredModel(options);
-          imageModels = images;
         }
       } catch {}
     };
@@ -104,7 +102,7 @@ export const MistralDriver: ProviderDriver<MistralConfig> = {
     return createOpenAIChatRuntime({
       input, driverKind: "mistral", apiKey, apiUrl: config.url,
       tools: config.tools, models: () => catalog, refreshModels, contentText,
-      computerUse: true, imageInput: (model) => imageModels.has(model),
+      computerUse: true, imageInput: (model) => catalog.options.some(option => option.id === model && option.imageInput !== false),
       requestBody: (model, messages, stream) => ({ model, messages, stream }),
       httpErrorLabel: "Mistral",
       missingKeyError: "Save a Mistral API key in Settings → AI → Providers, or set MISTRAL_API_KEY.",

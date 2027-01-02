@@ -11,8 +11,10 @@ import { expect, it } from "vitest";
 import { launchVerificationServer, runControlOmb, verificationServerArgs, verificationServerEnvironment } from "../scripts/control-omb.ts";
 import { createControlClient } from "./control-client.ts";
 import { removeTempDir, waitForExit } from "./testing/cleanup.ts";
+import { jsonLines } from "./testing/json-lines.ts";
 import { freePortBlock } from "./testing/ports.ts";
 import { hostTimeout } from "./testing/host-timeout.ts";
+import { spareServers } from "./testing/spare-server.ts";
 import { ownTurnText } from "./testing/room-handoff-agent.ts";
 import { withAnswer } from "./testing/your-computer.ts";
 import { isTitleCall } from "./testing/title-call.ts";
@@ -29,8 +31,6 @@ const INTERRUPTED_OUTWARD = "Interrupted by an OpenMausBot restart after it alre
 const SETTLED = "Your downstream room requests have settled.";
 const REPORT_FROM_MIRA = "[From @Mira (bot) · report on assignment";
 
-const jsonl = (path: string): any[] => existsSync(path)
-  ? readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : [];
 
 type Row = Record<string, any>;
 interface RuntimeDb {
@@ -118,16 +118,21 @@ async function composioStub() {
   };
 }
 
+// Each test still gets its own server; the next one boots while this one runs.
+const takeServer = spareServers();
+
 async function scenario(test: (f: any) => Promise<void>, options: { env?: Record<string, string>; fake?: Record<string, string>; scripted?: boolean } = {}) {
-  const parentEnv: NodeJS.ProcessEnv = { ...process.env, ...options.fake };
-  const session = await launchVerificationServer(parentEnv, undefined, undefined, undefined, undefined, { scripted: options.scripted !== false });
+  const parentEnv: NodeJS.ProcessEnv = { ...process.env, ...options.fake, ...options.env };
+  const launch = () => launchVerificationServer(parentEnv, undefined, undefined, undefined, undefined, { scripted: options.scripted !== false });
+  // `env` names a stand-in the test started itself, so no other test can use that server.
+  const session = await (options.env ? launch() : takeServer(JSON.stringify(options), launch));
   const url = session.info.url;
   const dataDir = session.info.dataDir;
   let server: ChildProcess = session.child;
   let restarted = false;
-  const restart = async (signal: NodeJS.Signals, extraEnv: Record<string, string> = {}) => {
+  const restart = async (signal: NodeJS.Signals) => {
     await waitForExit(server, { signal });
-    const env = { ...verificationServerEnvironment(parentEnv, dataDir, Number(new URL(url).port)), ...extraEnv };
+    const env = verificationServerEnvironment(parentEnv, dataDir, Number(new URL(url).port));
     const log = openSync(session.info.logPath, "a", 0o600);
     server = spawn(process.execPath, verificationServerArgs(env), { cwd: ROOT, env, stdio: ["ignore", log, log] });
     restarted = true;
@@ -137,8 +142,6 @@ async function scenario(test: (f: any) => Promise<void>, options: { env?: Record
     }, { timeout: 30_000 }).toBe(true);
   };
   try {
-    // The launcher's environment is hermetic: a loopback backend the server must reach is given on a restart.
-    if (options.env) await restart("SIGTERM", options.env);
     const api = async (method: string, path: string, body?: unknown) => {
       const response = await fetch(`${url}${path}`, { method, headers: { "content-type": "application/json", origin: url },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(20_000) });
@@ -166,7 +169,7 @@ async function scenario(test: (f: any) => Promise<void>, options: { env?: Record
     const db = () => readRuntimeDb(dataDir);
     const roots = () => db().assignments.filter((row) => !row.parentId);
     const eventsOf = (id: string) => db().events.filter((event) => event.assignmentId === id).map((event) => event.kind);
-    const turns = (botId?: string): any[] => jsonl(`${planPath}.evidence.jsonl`).filter((turn) => !botId || turn.botId === botId);
+    const turns = (botId?: string): any[] => jsonLines(`${planPath}.evidence.jsonl`).filter((turn) => !botId || turn.botId === botId);
     const turn = (key: string) => turns().find((candidate) => candidate.planKey === key);
     const own = (record: any): string => ownTurnText(record?.prompt);
     const body = (record: any): string => own(record).replace(/^\s*Current time when this message was sent:[^\n]*\n+/, "");
@@ -401,13 +404,38 @@ it("T5 reruns a person's cut turn once after a restart, with the restart note fi
   expect(f.turns(f.clive.id).filter((record: any) => record.planKey === "C-RERUN")).toHaveLength(1);
 }), hostTimeout(90_000));
 
+it("ends a step-capped Bot API call after reporting failure to the caller", async () => {
+  const model = await loopbackModel();
+  try {
+    await scenario(async (f) => {
+      const bot = (await f.cli("new-bot", "--name", "Worker")).bot;
+      const compat = { key: "synthetic-fixture-key", url: model.url, model: "loop-model" };
+      expect((await f.api("PATCH", "/api/config", { openaiCompat: compat, maxTurnToolCalls: 20 })).status).toBe(200);
+      await f.cli("set-model", "--bot", bot.id, "--instance", "openaiCompat", "--model", "loop-model");
+      model.answer(({ lastUser }) => lastUser.includes(STEP_CAP_CONTINUES) ? { say: "Unexpected continuation" } : { call: true });
+      const { url, key } = (await f.api("POST", `/api/bots/${bot.id}/bot-api`, { enabled: true })).body;
+      const response = await fetch(url, {
+        method: "POST", headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+        body: JSON.stringify({ message: "API-LIMIT: build an export", wait: 100 }),
+      });
+      expect(response.status).toBe(502);
+      expect(model.requests.filter(r => r.lastUser.includes("API-LIMIT") && !r.lastUser.includes(STEP_CAP_CONTINUES))).toHaveLength(21);
+      const root = f.roots().find((row: any) => row.assignee.botId === bot.id);
+      expect(f.eventsOf(root.id)).not.toContain("continued");
+      expect(root).toMatchObject({ status: "failed", executions: 1 });
+    });
+  } finally {
+    await model.close();
+  }
+}, hostTimeout(150_000));
+
 it("T6 continues a person's step-capped turn in place on the same root", async () => {
   const model = await loopbackModel();
   try {
     await scenario(async (f) => {
       const eli = (await f.cli("new-bot", "--name", "Eli", "--section", "Engineering")).bot;
       const compat = { key: "synthetic-fixture-key", url: model.url, model: "loop-model" };
-      expect((await f.api("PATCH", "/api/config", { openaiCompat: compat })).status).toBe(200);
+      expect((await f.api("PATCH", "/api/config", { openaiCompat: compat, maxTurnToolCalls: 20 })).status).toBe(200);
       await f.cli("set-model", "--bot", eli.id, "--instance", "openaiCompat", "--model", "loop-model");
       model.answer(({ lastUser }: ModelRequest) => lastUser.includes(STEP_CAP_CONTINUES) ? { say: "T6-DONE: finished the rest." } : { call: true });
       const job = eli.activeTaskId;
@@ -418,7 +446,7 @@ it("T6 continues a person's step-capped turn in place on the same root", async (
       const root = f.roots()[0];
       expect(root).toMatchObject({ status: "completed", outcome: "done", executions: 2, result: "T6-DONE: finished the rest." });
       expect(f.eventsOf(root.id)).toEqual(expect.arrayContaining(["started", "continued", "started", "settled"]));
-      expect(model.requests.filter((sent) => sent.lastUser.includes("T6-JOB") && !sent.lastUser.includes(STEP_CAP_CONTINUES))).toHaveLength(201);
+      expect(model.requests.filter((sent) => sent.lastUser.includes("T6-JOB") && !sent.lastUser.includes(STEP_CAP_CONTINUES))).toHaveLength(21);
       const continued = model.requests.filter((sent) => sent.lastUser.includes(STEP_CAP_CONTINUES));
       expect(continued).toHaveLength(1);
       expect(continued[0]!.lastUser).toMatch(/Every step so far is listed in \S*handoffs\S*; read it before going on\./);
@@ -440,6 +468,7 @@ itHost("T7 queues a root on the computer seat at the wait ceiling and continues 
   const ui = join(home, "static");
   const stateFile = join(home, "vm.json");
   const dumpFile = join(home, "dump.json");
+  const secondFile = join(home, "second.json");
   const finishFile = join(home, "finish");
   let output = "";
   let child: ChildProcess | null = null;
@@ -463,9 +492,9 @@ itHost("T7 queues a root on the computer seat at the wait ceiling and continues 
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
   };
-  const dumpFor = (botId: string): Promise<any> => until((): any => {
-    if (!existsSync(dumpFile)) return null;
-    try { const sent = JSON.parse(readFileSync(dumpFile, "utf8")); return sent.mcpConfig?.mcpServers?.computer?.env?.OMB_CONTROL_URL?.includes(botId) ? sent : null; } catch { return null; }
+  const dumpFor = (botId: string, file = dumpFile): Promise<any> => until((): any => {
+    if (!existsSync(file)) return null;
+    try { const sent = JSON.parse(readFileSync(file, "utf8")); return sent.mcpConfig?.mcpServers?.computer?.env?.OMB_CONTROL_URL?.includes(botId) ? sent : null; } catch { return null; }
   }, Boolean);
   const gate = (sent: any) => createControlClient({ url: sent.mcpConfig.mcpServers.computer.env.OMB_CONTROL_URL, token: sent.mcpConfig.mcpServers.computer.env.OMB_CONTROL_TOKEN }).state(true);
   const taskOf = (botId: string, threadId: string) => api("GET", "/api/bots?messages=0").then(({ body }) =>
@@ -482,10 +511,11 @@ itHost("T7 queues a root on the computer seat at the wait ceiling and continues 
     writeFileSync(join(home, "user-data", "cua-connection.json"), JSON.stringify({
       mode: "embedded", status: "ready", socketPath: join(home, "cua.sock"), mcpCommand: "/fixture/cua-driver", mcpArgs: ["mcp"], mcpEnv: {},
     }), { mode: 0o600 });
-    writeFileSync(join(data, "config.json"), JSON.stringify({ instances: { claude: {
+    const provider = (file: string) => ({
       driver: "claudeAgent", config: { cli: join(ROOT, "server/testing/fake-claude-cli.ts") },
-      environment: { FAKE_CLAUDE_MODE: "slow", FAKE_CLAUDE_DUMP: dumpFile, FAKE_CLAUDE_SLOW_FINISH_GATE: finishFile },
-    } } }));
+      environment: { FAKE_CLAUDE_MODE: "slow", FAKE_CLAUDE_DUMP: file, FAKE_CLAUDE_SLOW_FINISH_GATE: finishFile },
+    });
+    writeFileSync(join(data, "config.json"), JSON.stringify({ instances: { claude: provider(dumpFile), second: provider(secondFile) } }));
     const proc = spawn(process.execPath, ["--import", pathToFileURL(join(ROOT, "server/testing/group-local-vm-hooks.mjs")).href,
       "--import", pathToFileURL(join(ROOT, "server/testing/desktop-parent.mjs")).href, join(ROOT, "server/index.ts")], {
       cwd: ROOT, env: {
@@ -524,11 +554,11 @@ itHost("T7 queues a root on the computer seat at the wait ceiling and continues 
     const parkedChip = chat.find((message) => chipText(message).includes("Parked — it continues automatically when the computer is free"));
     expect(parkedChip, JSON.stringify(chat.map(chipText))).toBeDefined();
     expect(chipText(parkedChip)).toContain("Seat Holder");
-    const { bot: second } = await apiOk("POST", "/api/bots", { name: "Seat Second", settings: { approvalMode: "ask" } });
+    const { bot: second } = await apiOk("POST", "/api/bots", { name: "Seat Second", modelSelection: { instanceId: "second", model: "claude-sonnet-5" }, settings: { approvalMode: "ask" } });
     const { task: wait2 } = await apiOk("POST", `/api/bots/${second.id}/tasks`, {});
     await apiOk("POST", `/api/bots/${second.id}/messages`, { text: "T7-JOB-2: use the screen as well.", threadId: wait2.threadId });
     await until(() => taskOf(second.id, wait2.threadId), (task) => task?.busy === true);
-    expect((await withAnswer(base, wait2.threadId, gate(await dumpFor(second.id)))).held).toBe(true);
+    expect((await withAnswer(base, wait2.threadId, gate(await dumpFor(second.id, secondFile)))).held).toBe(true);
     const root2 = (await until(() => roots().find((row) => row.assignee?.destination?.threadId === wait2.threadId), (row) => row?.status === "queued"))!;
     expect(root2).toMatchObject({ status: "queued", executions: 1, continuation: { note: expect.stringContaining(SEAT_FREE), count: 1 } });
     expect(root2.createdAt).toBeGreaterThan(root.createdAt);
@@ -547,7 +577,7 @@ itHost("T7 queues a root on the computer seat at the wait ceiling and continues 
       && events.slice(0, index).some((prior) => prior.assignmentId === id && prior.kind === "started"));
     expect(secondStart(root.id)).toBeGreaterThan(-1);
     expect(secondStart(root.id)).toBeLessThan(secondStart(root2.id));
-    const resumed = await dumpFor(second.id);
+    const resumed = await dumpFor(second.id, secondFile);
     expect(JSON.stringify(resumed.prompt)).toContain(SEAT_FREE);
     const after = (await api("GET", `/api/threads/${wait.threadId}/messages?limit=100`)).body.messages as any[];
     expect(after.filter((message) => chipText(message).includes("Parked — it continues automatically")).length).toBe(1);
@@ -777,7 +807,7 @@ it("T11 does not rerun a cut turn that already pushed: the root ends with what i
   }
 }, hostTimeout(90_000));
 
-const STALL_CLOCK = { OMB_TEST_STALL_CLOCK: "1" };
+const STALL_CLOCK = { OMB_TEST_STALL_CLOCK: "1", OMB_TEST_STALL_RELEASE_MS: "600" };
 
 type CardState = { status?: string; stopped?: boolean; resumed?: boolean };
 type StallFixture = {
@@ -877,3 +907,32 @@ it("T12 a turn the watchdog stops after it posted a sign-in card fails as stalle
   expect(done.body).toEqual({ done: true, resumed: false });
   await answerStartsNothing(f, job);
 }, { fake: STALL_CLOCK }), hostTimeout(60_000));
+
+it.each([false, true])("reports the outcome of a stalled owner API turn after delegation (failure: %s)", (failure) => scenario(async f => {
+  const mira = (await f.cli("new-bot", "--name", "Mira", "--section", "Engineering")).bot;
+  const path = `/api/bots/${f.clive.id}`;
+  expect((await f.api("PATCH", path, { chiefOfStaff: true, managedSections: ["Engineering"], acknowledgePeerScope: true })).status).toBe(200);
+  f.script(f.clive.id,
+    { key: "C1", match: [SETTLED, "EXPORT-RESULT"], ...(failure ? { failWith: "private runtime failure" } : { reply: "Export ready" }) },
+    { key: "C0", match: ["API-EXPORT"], steps: [{ arguments: { bot_ids: [mira.id], message: "Prepare the export" } }],
+      gateFile: f.gate("c0"), reply: "Never delivered" });
+  f.script(mira.id, { key: "M1", match: ["Prepare the export"], reply: "EXPORT-RESULT" });
+  const { url, key } = (await f.api("POST", path + "/bot-api", { enabled: true })).body;
+  expect((await f.api("POST", path + "/bot-api/acts-as-owner", { enabled: true })).status).toBe(200);
+  const headers = { authorization: `Bearer ${key}`, "content-type": "application/json" };
+  const pending = fetch(url, { method: "POST", headers, signal: AbortSignal.timeout(60_000), body: JSON.stringify({ message: "API-EXPORT: have Mira prepare the export", wait: 100 }) });
+  await expect.poll(() => f.db().assignments.find((row: Row) => row.parentId)?.status, { timeout: 30_000 }).toBe("completed");
+  const marker = join(f.dataDir, "stall-turns");
+  writeFileSync(marker, "now");
+  const response = await pending.finally(() => rmSync(marker, { force: true }));
+  expect(response.status).toBe(502);
+  const thread = f.roots()[0].assignee.destination.threadId;
+  expect(await response.json()).toMatchObject({ thread, error: expect.stringMatching(/could not answer/) });
+  await expect.poll(async () => {
+    const read = await fetch(url + "?thread=" + thread, { headers, signal: AbortSignal.timeout(5_000) });
+    return { status: read.status, body: await read.json() };
+  }, { timeout: 20_000 }).toMatchObject(failure
+    ? { status: 502, body: { error: expect.stringMatching(/could not answer/) } }
+    : { status: 200, body: { thread, reply: expect.stringContaining("Export ready") } });
+  expect(f.db().assignments.filter((row: Row) => row.parentId)).toHaveLength(1);
+}, { fake: STALL_CLOCK }), hostTimeout(120_000));

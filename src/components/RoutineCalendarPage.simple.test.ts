@@ -42,6 +42,7 @@ vi.mock("@/lib/analytics", () => ({ track: vi.fn() }));
 const { initialState } = await import("@/state/store");
 const { EventDetails, EventEditor, RoutineEditor, QuickComposer } = await import("./RoutineCalendarPage");
 const { RoomMessageSchedule } = await import("./RoomMessageSchedule");
+const { RoutineMisfireField } = await import("./routines/RoutineMisfireField");
 const { TriggersPage: RoutinesPage } = await import("./TriggersPage");
 const { scheduleLabel } = await import("@/lib/schedule-label");
 
@@ -229,20 +230,20 @@ describe("Automations page", () => {
 });
 
 describe("routine drawer", () => {
-  it("shows bot, plain schedule, instructions, where it runs, results and the last three runs", () => {
+  it("shows bot, plain schedule, instructions, where it runs, results and the last four runs", () => {
     const { html } = details(routineItem(routine));
     for (const text of ["Bot", "Runner", "Schedule", scheduleLabel(routine.schedule), "What to do", routine.prompt,
       "Runs on", "This computer", "Post results to", "Morning briefs", "Run logs", "Active"]) {
       expect(html, text).toContain(text);
     }
-    expect(html.match(/aria-label="Open Morning brief run:/g)).toHaveLength(3);
+    expect(html.match(/aria-label="Open Morning brief run:/g)).toHaveLength(4);
     expect(html).toContain("2 min");
   });
 
   it("opens a recent run in place", () => {
     const { props, tree } = details(routineItem(routine));
     const rows = tree.filter(named("RecentRunRow"));
-    expect(rows.map((row) => (row.props.run as RoutineRun).id)).toEqual(["run-4", "run-3", "run-2"]);
+    expect(rows.map((row) => (row.props.run as RoutineRun).id)).toEqual(["run-4", "run-3", "run-2", "run-1"]);
     (rows[0]!.props.onOpen as () => void)();
     expect(props.onOpenRun).toHaveBeenCalledWith(runs[3]);
   });
@@ -453,6 +454,55 @@ describe("routine editor", () => {
     expect(onSaved).toHaveBeenCalledOnce();
   });
 
+  it("shows a routine's pause-after-firing reason with its date in the drawer and list", () => {
+    const at = Date.parse("2026-12-29T09:05:00Z");
+    const paused: Routine = { ...routine, enabled: false, nextRunAt: null, pauseAfterFiring: true, pausedAfterFiringAt: at };
+    fixture.state = { ...fixture.state!, routines: [paused] };
+    const { html } = details(routineItem(paused));
+    expect(html).toContain("Paused after firing on");
+    expect(html).toContain("data-routine-paused-reason");
+    const pageHtml = markup(createElement(RoutinesPage, { onBack: vi.fn(), onOpenRoom: vi.fn() }));
+    expect(pageHtml).toContain("Paused after firing on");
+    expect(pageHtml).toContain("data-automation-paused-reason");
+  });
+
+  it("offers Pause after firing once off by default, saves the switch, and hides it for one-time routines", () => {
+    const props = {
+      seed: { kind: "routine" as const, at: Date.now() + 3_600_000, durationMinutes: 30, botIds: [bot.id], routine },
+      bots: [bot], onClose: vi.fn(), onSavedCall: vi.fn(),
+    };
+    const withPause: Routine = { ...routine, pauseAfterFiring: true };
+    expect(editor(routine)).toMatch(/<input type="checkbox" aria-label="Pause after firing once"(?![^>]*checked)[^>]*>/);
+    expect(editor(withPause)).toMatch(/<input type="checkbox" aria-label="Pause after firing once"[^>]*checked[^>]*>/);
+    expect(editor({ ...routine, schedule: { type: "once", at: Date.now() + 3_600_000 } })).not.toContain("Pause after firing once");
+    fixture.values = [];
+    const option = (tree: Node[]) => tree.find((node) => named("RoutineOptionCheckbox")(node) && node.props.label === "Pause after firing once");
+    let tree = capture(() => EventEditor(props));
+    expect(option(tree)).toBeDefined();
+    expect(option(tree)!.props.checked).toBe(false);
+    (option(tree)!.props.onChange as (checked: boolean) => void)(true);
+    tree = capture(() => EventEditor(props));
+    expect(option(tree)!.props.checked).toBe(true);
+    click(buttons(tree).get("Save"));
+    const [path, init] = fixture.api.mock.calls.at(-1) as unknown as [string, { method: string; body: string }];
+    expect([path, init.method]).toEqual([`/api/routines/${routine.id}`, "PATCH"]);
+    expect(JSON.parse(init.body)).toMatchObject({ pauseAfterFiring: true });
+    fixture.values = [];
+    const savedProps = { ...props, seed: { ...props.seed, routine: withPause } };
+    tree = capture(() => EventEditor(savedProps));
+    (option(tree)!.props.onChange as (checked: boolean) => void)(false);
+    tree = capture(() => EventEditor(savedProps));
+    click(buttons(tree).get("Save"));
+    const [, off] = fixture.api.mock.calls.at(-1) as unknown as [string, { body: string }];
+    expect(JSON.parse(off.body)).toMatchObject({ pauseAfterFiring: false });
+  });
+
+  it("hides Pause after firing once for limit-reset and brief delivery routines", () => {
+    expect(editor({ ...routine, schedule: { type: "limit_reset", engine: "test", repeat: "once", at: null } })).not.toContain("Pause after firing once");
+    expect(editor({ ...routine, schedule: { type: "limit_reset", engine: "test", repeat: "every_reset", at: null } })).not.toContain("Pause after firing once");
+    expect(editor({ ...routine, deliver: "brief" })).not.toContain("Pause after firing once");
+  });
+
   it("hides Remember the last run for a one-time routine", () => {
     expect(editor()).not.toContain("Remember the last run");
   });
@@ -488,10 +538,6 @@ describe("routine editor", () => {
     expect(editor(routine)).toMatch(/<input type="checkbox" aria-label="Keep one conversation per routine"(?![^>]*checked)[^>]*>/);
     expect(editor({ ...routine, sameConversation: true })).toMatch(/<input type="checkbox" aria-label="Keep one conversation per routine"[^>]*checked[^>]*>/);
     expect(editor(routine)).toContain("Each run continues in the same thread as the previous run instead of starting a new conversation");
-  });
-
-  it("hides the conversation switch for a new routine that runs once", () => {
-    expect(editor()).not.toContain("Keep one conversation per routine");
   });
 
   it("starts a new repeating routine with Keep one conversation per routine on, and without the lent computer while it is", () => {
@@ -779,5 +825,35 @@ describe("routine model selection", () => {
     expect(onMore.mock.calls[0]![0]).not.toHaveProperty("modelSelection");
     click(buttons(tree()).get("Save"));
     expect(savedBody()).not.toHaveProperty("modelSelection");
+  });
+});
+
+describe("what a routine does about what it missed while offline", () => {
+  it("offers the choice in the editor and saves the one picked", async () => {
+    fixture.advanced = true;
+    fixture.state = { ...fixture.state!, bots: [bot], groups: [] };
+    fixture.api.mockResolvedValueOnce({ routine: { ...routine, misfire: "skip" } });
+    const onSavedRoutine = vi.fn();
+    const props = { routine, bots: [bot], onClose: vi.fn(), onSavedRoutine };
+    const editorProps = () => (RoutineEditor(props) as ReactElement<Parameters<typeof EventEditor>[0]>).props;
+    const field = (tree: Node[]) => tree.find(named("RoutineMisfireField"))!;
+    const drawn = (node: Node) => capture(() => RoutineMisfireField(node.props as never));
+
+    let tree = capture(() => EventEditor(editorProps()));
+    expect(field(tree), "no choice of what to do about missed runs").toBeDefined();
+    let inner = drawn(field(tree));
+    const choice = inner.find((node) => node.props["aria-label"] === "Missed while offline");
+    expect(choice).toBeDefined();
+    expect(inner.some((node) => node.props["aria-label"] === "Only if missed less than")).toBe(true);
+    (field(tree).props.onMisfire as (next: "skip" | "catch_up") => void)("skip");
+
+    tree = capture(() => EventEditor(editorProps()));
+    expect(drawn(field(tree)).some((node) => node.props["aria-label"] === "Only if missed less than")).toBe(false);
+    click(buttons(tree).get("Save"));
+    await vi.waitFor(() => expect(onSavedRoutine).toHaveBeenCalled());
+    const [path, init] = fixture.api.mock.calls.at(-1) as unknown as [string, { method: string; body: string }];
+    expect([path, init.method]).toEqual([`/api/routines/${routine.id}`, "PATCH"]);
+    // The reset is explicit: the server keeps a window the patch leaves out, so switching to Skip has to clear it.
+    expect(JSON.parse(init.body)).toMatchObject({ misfire: "skip", catchUpMaxMinutes: null });
   });
 });

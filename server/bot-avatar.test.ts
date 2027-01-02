@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  AVATAR_PICTURE_MAX_BYTES,
   avatarCropRadius,
+  botAvatarPictureSchema,
   botAvatarProfile,
-  botAvatarCropSchema,
   botAvatarUrlFromStoredPath,
   botAvatarUrlSchema,
   clampAvatarFocus,
@@ -11,13 +12,6 @@ import {
 } from "../shared/bot-avatar.ts";
 
 describe("bot avatar profile schema", () => {
-  it("accepts the four supported display shapes", () => {
-    for (const crop of ["mascot", "circle", "rounded", "square"]) {
-      expect(botAvatarCropSchema.parse(crop)).toBe(crop);
-    }
-    expect(botAvatarCropSchema.safeParse("hexagon").success).toBe(false);
-  });
-
   it("only accepts app-owned raster attachments", () => {
     expect(botAvatarUrlSchema.parse("/api/attachments/123e4567-e89b-12d3-a456-426614174000.webp"))
       .toContain("/api/attachments/");
@@ -58,5 +52,25 @@ describe("bot avatar profile schema", () => {
   it("falls back safely for malformed persisted data", () => {
     expect(botAvatarProfile({ avatarUrl: "https://example.test/pixel.png", avatarCrop: "round" }))
       .toEqual({ avatarCrop: "mascot" });
+    expect(botAvatarProfile({ avatarUrl: "data:image/png;base64,iVBORw0KGgo=", avatarCrop: "circle" }))
+      .toEqual({ avatarCrop: "circle" });
+  });
+
+  it("validates bounded raster data URLs only for display copies", () => {
+    const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    expect(botAvatarPictureSchema.parse(png)).toBe(png);
+    const maxData = Buffer.alloc(AVATAR_PICTURE_MAX_BYTES, 1).toString("base64");
+    expect(botAvatarPictureSchema.safeParse(`data:image/jpeg;base64,${maxData}`).success).toBe(true);
+    const overData = Buffer.alloc(AVATAR_PICTURE_MAX_BYTES + 1, 1).toString("base64");
+    for (const bad of [
+      `data:image/jpeg;base64,${overData}`,
+      "data:image/svg+xml;base64,PHN2Zz4=",
+      "data:image/png;base64,abc",
+      "https://tracker.example/avatar.png",
+      "/api/attachments/abc.png",
+    ]) {
+      expect(botAvatarPictureSchema.safeParse(bad).success, bad.slice(0, 40)).toBe(false);
+    }
+    expect(botAvatarUrlSchema.safeParse(png).success).toBe(false);
   });
 });

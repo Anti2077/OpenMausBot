@@ -40,7 +40,7 @@ describe("plugins modal translation", () => {
     const confirmation = disconnectAccountConfirmation("Gmail", { id: "ca_work", alias: "work" });
     expect(confirmation).toContain("“work” (ca_work)");
     expect(confirmation).toBe(
-      t("connectors.disconnectConfirm", { identity: "“work” (ca_work)", service: "Gmail" }),
+      t("connectors.disconnectOnlyConfirm", { identity: "“work” (ca_work)", service: "Gmail" }),
     );
     expect(confirmation).not.toContain("Disconnect");
   });
@@ -53,14 +53,14 @@ describe("plugins modal translation", () => {
     });
   });
 
-  it("translates the Agentcard card's generic strings and leaves its untranslated copy in English", () => {
+  it("translates the Agentcard description and controls into Korean", () => {
     setLocale("ko");
     const html = renderToStaticMarkup(createElement(() => McpServersPanel({ hostedCards: { shown: () => true, onConnections: () => {} } })));
     expect(html).toContain(`aria-label="${locales.ko!["hostedMcp.connect"]!.replace("{service}", "Agentcard")}"`);
     expect(html).toContain(locales.ko!["hostedMcp.access"]);
     expect(html).not.toContain("Connect Agentcard");
-    expect(locales.ko).not.toHaveProperty("agentcard.description");
-    expect(html).toContain("Shop and pay from your own Agentcard account.");
+    expect(html).toContain(locales.ko!["agentcard.description"]);
+    expect(html).not.toContain("Shop and pay from your own Agentcard account.");
   });
 
   it("translates the in-chat connector card", () => {

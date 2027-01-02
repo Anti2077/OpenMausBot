@@ -1,8 +1,10 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import type { AddressInfo } from "node:net";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { createInterface } from "node:readline";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -10,7 +12,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { writeFileAtomic } from "./atomic.ts";
 import { cloudHomePrompt } from "./system-prompt.ts";
 import { availableTools, catalogProfileFromEnv } from "./drivers/agents-catalog.ts";
-import { CONTROL_HANDED_BACK, CONTROL_REFUSAL_PLAIN, controlRefusal, createControlClient } from "./control-client.ts";
+import { CONTROL_HANDED_BACK, CONTROL_REFUSAL_PLAIN, CONTROL_TURN_ENDED, controlRefusal, createControlClient } from "./control-client.ts";
 import { freePortBlock } from "./testing/ports.ts";
 import { readHandoffs } from "./testing/handoff-rows.ts";
 import { removeTempDir, waitForExit } from "./testing/cleanup.ts";
@@ -19,6 +21,8 @@ import { THIS_COMPUTER_NOT_READY } from "../shared/your-computer.ts";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const CALL_WAIT_MS = 3_000;
+/** The engine of turns that never look at a screen by themselves. */
+const NO_SCREEN = { instanceId: "claude_no_screen", model: "claude-sonnet-5" };
 let child: ChildProcess;
 let startServer: (computerWaitMaxMs?: number) => Promise<void>;
 let fixtureHome = "";
@@ -41,8 +45,8 @@ const api = async (method: string, path: string, body?: unknown) => {
   expect(r.ok, `${method} ${path}: ${JSON.stringify(result)}`).toBe(true);
   return result;
 };
-async function until<T>(read: () => T | Promise<T>, accept: (value: T) => boolean): Promise<T> {
-  const end = Date.now() + 15_000;
+async function until<T>(read: () => T | Promise<T>, accept: (value: T) => boolean, timeoutMs = 15_000): Promise<T> {
+  const end = Date.now() + timeoutMs;
   for (;;) {
     const value = await read();
     if (accept(value)) return value;
@@ -71,7 +75,7 @@ const roomOutcome = (groupId: string) => until(() => readHandoffs(join(fixtureHo
   Boolean);
 
 beforeAll(async () => {
-  fixtureHome = mkdtempSync(join(tmpdir(), "omb-group-vm-"));
+  fixtureHome = realpathSync(mkdtempSync(join(tmpdir(), "omb-group-vm-")));
   stateFile = join(fixtureHome, "vm.json");
   dumpFile = join(fixtureHome, "dump.json");
   finishFile = join(fixtureHome, "finish");
@@ -111,14 +115,19 @@ beforeAll(async () => {
   });
   await new Promise<void>(resolve => boatServer.listen(0, "127.0.0.1", resolve));
   const boatPort = (boatServer.address() as { port: number }).port;
-  writeFileSync(join(data, "config.json"), JSON.stringify({ instances: { claude: {
-    driver: "claudeAgent", config: { cli: join(ROOT, "server/testing/fake-claude-cli.ts") },
+  const environment = { FAKE_CLAUDE_MODE: "slow", FAKE_CLAUDE_DUMP: dumpFile, FAKE_CLAUDE_SLOW_FINISH_GATE: finishFile };
+  const engine = { driver: "claudeAgent", config: { cli: join(ROOT, "server/testing/fake-claude-cli.ts") } };
+  writeFileSync(join(data, "config.json"), JSON.stringify({ instances: {
     // Its first computer call is what creates or wakes the Boat, as with a real model.
-    environment: { FAKE_CLAUDE_MODE: "slow", FAKE_CLAUDE_DUMP: dumpFile, FAKE_CLAUDE_SLOW_FINISH_GATE: finishFile, FAKE_CLAUDE_USES_CLOUD_COMPUTER: "1" },
-  } } }));
+    claude: { ...engine, environment: { ...environment, FAKE_CLAUDE_USES_CLOUD_COMPUTER: "1" } },
+    [NO_SCREEN.instanceId]: { ...engine, environment },
+  } }));
   const port = await freePortBlock([0, 1]);
   base = `http://127.0.0.1:${port}`;
   startServer = async (computerWaitMaxMs) => {
+    // A server ended outright, as every one is on Windows, leaves its lease on the folder. The next one refuses to start
+    // where a busy machine cannot tell it in time that the owner is gone.
+    rmSync(join(data, "openmausbot-server.lease"), { force: true });
     // Started as the desktop app starts its own server, which hears the app's driver record over its parent port.
     child = spawn(process.execPath, ["--import", pathToFileURL(join(ROOT, "server/testing/group-local-vm-hooks.mjs")).href,
       "--import", pathToFileURL(join(ROOT, "server/testing/desktop-parent.mjs")).href, join(ROOT, "server/index.ts")], {
@@ -137,9 +146,9 @@ beforeAll(async () => {
     child.stdout!.on("data", () => {});
     child.stderr!.on("data", c => { stderr += c; });
     await until(async () => {
-      if (child.exitCode !== null) throw new Error(stderr);
-      try { return (await fetch(base + "/api/health")).ok; } catch { return false; }
-    }, Boolean);
+      if (child.exitCode !== null || child.signalCode !== null) throw new Error(stderr);
+      try { return (await fetch(base + "/api/health", { signal: AbortSignal.timeout(1_000) })).ok; } catch { return false; }
+    }, Boolean, process.platform === "win32" ? 45_000 : 15_000);
     await stepDownSeededChief();
   };
   await startServer();
@@ -232,13 +241,126 @@ describe("Local VM stop and resume", () => {
   });
 });
 
-describe("scheduled Local VM readiness", () => {
-  afterAll(async () => {
-    // The scheduled pool run leaves thread affinity in memory, which changes the next cold pool's seat order.
-    await waitForExit(child, { signal: "SIGTERM" });
-    await startServer();
-  });
+describe("scheduled Auto Local VM", () => {
+  it.each(["stopped", "missing", "start failed", "image busy"])("defers a scheduled Auto desktop when %s until the first command", async initial => {
+    for (const path of [dumpFile, finishFile]) rmSync(path, { force: true });
+    const { bot } = await api("POST", "/api/bots", { name: "Scheduled Auto", useDefaults: false, modelSelection: NO_SCREEN, settings: { browser: false } });
+    const stopped = initial !== "missing";
+    rmSync(stateFile + ".booting", { force: true });
+    vmState({ booting: initial === "stopped", failStart: initial === "start failed", containers: stopped ? ["shared"] : [], stopped: stopped ? ["shared"] : [] });
+    const actions = () => JSON.parse(readFileSync(stateFile, "utf8")).actions ?? [];
+    let routineId: string | undefined;
+    try {
+      const { routine } = await api("POST", "/api/routines", { name: "Auto fixture", prompt: "Return a summary.",
+        botId: bot.id, runOn: "maus", schedule: { type: "once", at: Date.now() + 1_000 } });
+      routineId = routine.id;
+      const run = async () => (await api("GET", "/api/routines")).runs.find((row: any) => row.routineId === routineId);
+      const started = await until(run, row => Boolean(row?.threadId));
+      expect(started).toMatchObject({ triggerSource: "schedule", manual: false });
+      const mounted: any = await dump();
+      expect(computer(mounted)).toBeTruthy();
+      expect(actions()).toEqual([]);
+      const token = mounted.mcpConfig.mcpServers.agents.env.OMB_COMMS_TOKEN;
+      const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+      const label = `Fixture ${initial}`;
+      await api("POST", "/api/vault/secrets", { name: label, value: "inert-placeholder", bots: [bot.id] });
+      const file = await fetch(base + "/api/internal/request-credential", { method: "POST", headers,
+        body: JSON.stringify({ fromBotId: bot.id, fromThreadId: started.threadId, label, reason: "Fixture only", delivery: "file" }) });
+      expect(file.status).toBe(200);
+      const result = await file.json() as { text: string };
+      const path = result.text.match(/to the file (.+?)\. Read/)?.[1];
+      if (!path) throw new Error("Missing file path in credential response");
+      expect(readFileSync(path, "utf8") === "inert-placeholder").toBe(true);
+      expect(actions()).toEqual([]);
+      expect(mounted.cwd.startsWith(fixtureHome)).toBe(true);
+      const report = join(mounted.cwd, "host-report.txt");
+      writeFileSync(report, "scheduled report");
+      const attach = (path: string) => fetch(base + "/api/internal/attach-file", { method: "POST", headers, body: JSON.stringify({ path }) });
+      const outside = join(fixtureHome, "outside.txt");
+      writeFileSync(outside, "unrelated");
+      expect((await attach(outside)).status).toBe(403);
+      const host = await attach(report);
+      expect(host.status, await host.text()).toBe(200);
+      const encoded = join(mounted.cwd, "host report #2.txt");
+      writeFileSync(encoded, "another report");
+      expect((await attach(pathToFileURL(encoded).href)).status).toBe(200);
+      expect((await attach(pathToFileURL(outside).href)).status).toBe(403);
+      expect(actions()).toEqual([]);
+      if (initial === "image busy") {
+        rmSync(stateFile + ".pull", { force: true });
+        vmState({ containers: ["shared"], holdPull: true });
+        const pulling = api("POST", "/api/local-computer/pull", {});
+        try {
+          await until(() => existsSync(stateFile + ".pull"), Boolean);
+          expect((await check(computer(mounted))).blockedReason).toContain("wait for setup to finish");
+        } finally {
+          vmState({ containers: ["shared"] });
+          await pulling;
+        }
+        const { bot: next } = await api("POST", "/api/bots", { name: "Second desktop user", modelSelection: NO_SCREEN });
+        try {
+          rmSync(dumpFile, { force: true });
+          await api("PATCH", `/api/bots/${next.id}`, { computer: "vm" });
+          await api("POST", `/api/bots/${next.id}/messages`, { text: "Use the desktop" });
+          expect((await check(computer(await dump()))).held).toBe(false);
+          expect((await attach(report)).status).toBe(200);
+        } finally {
+          await api("POST", `/api/bots/${next.id}/interrupt`, {});
+          await idle(next.id);
+          await api("DELETE", `/api/bots/${next.id}`);
+        }
+        writeFileSync(finishFile, "finish");
+        await until(run, row => row?.status === "completed");
+        return;
+      }
+      if (initial === "start failed") {
+        const exec = () => fetch(base + "/api/internal/vm-exec", { method: "POST", headers, body: JSON.stringify({ command: "pwd" }) });
+        expect((await exec()).status).toBe(409);
+        expect((await attach(report)).status).toBe(200);
+        expect((await attach(outside)).status).toBe(403);
+        expect((await exec()).status).toBe(409);
+        writeFileSync(finishFile, "finish");
+        await until(run, row => row?.status === "completed");
+        return;
+      }
+      for (const command of ["pwd", "whoami"]) {
+        const pending = fetch(base + "/api/internal/vm-exec", { method: "POST", headers, body: JSON.stringify({ command }) });
+        if (initial === "stopped" && command === "pwd") {
+          await until(() => existsSync(stateFile + ".booting"), Boolean);
+          const joining = check(computer(mounted));
+          const second = label + " second";
+          await api("POST", "/api/vault/secrets", { name: second, value: "inert-second", bots: [bot.id] });
+          const delivery = await fetch(base + "/api/internal/request-credential", { method: "POST", headers,
+            body: JSON.stringify({ fromBotId: bot.id, fromThreadId: started.threadId, label: second, reason: "Fixture only", delivery: "file" }) });
+          vmState({ ...JSON.parse(readFileSync(stateFile, "utf8")), booting: false });
+          expect((await joining).held).toBe(false);
+          const result = await delivery.json() as { text: string };
+          const during = result.text.match(/to the file (.+?)\. Read/)?.[1];
+          expect(during && existsSync(during)).toBe(true);
+        }
+        const response = await pending;
+        expect(response.status, await response.text()).toBe(200);
+        expect(JSON.parse(readFileSync(stateFile + ".exec", "utf8"))).toMatchObject({ target: { key: "shared" }, command });
+        expect(actions()).toEqual([{ action: stopped ? "start" : "run", target: "shared" }]);
+      }
+      const { target } = JSON.parse(readFileSync(stateFile + ".exec", "utf8"));
+      expect(target.workspaceDir.startsWith(fixtureHome)).toBe(true);
+      mkdirSync(target.workspaceDir, { recursive: true });
+      writeFileSync(join(target.workspaceDir, "guest-report.txt"), "guest report");
+      expect((await attach("/home/cua/workspace/guest-report.txt")).status).toBe(200);
+      expect(existsSync(path)).toBe(true);
+      writeFileSync(finishFile, "finish");
+      await until(run, row => row?.status === "completed");
+    } finally {
+      writeFileSync(finishFile, "finish");
+      await api("POST", `/api/bots/${bot.id}/interrupt`, {}); await idle(bot.id);
+      if (routineId) await api("DELETE", `/api/routines/${routineId}`);
+      await api("DELETE", `/api/bots/${bot.id}`);
+    }
+  }, 30_000);
+});
 
+describe("scheduled Local VM readiness", () => {
   it.each([
     { initial: "ready", mode: "pool" },
     { initial: "booting", mode: "shared" },
@@ -336,6 +458,9 @@ describe("Group Local VM ownership on the real isolated server", () => {
   });
 
   it.each([false, true])("provisions concurrent cold pool seats (existing per-bot desktops: %s)", async (existingPerBot) => {
+    // An earlier pool run leaves thread affinity in memory, which changes a cold pool's seat order.
+    await waitForExit(child, { signal: "SIGTERM" });
+    await startServer();
     vmState({ containers: [] });
     rmSync(dumpFile, { force: true }); rmSync(finishFile, { force: true });
     const bots: any[] = [];
@@ -401,8 +526,6 @@ describe("Group Local VM ownership on the real isolated server", () => {
       }
       await api("PATCH", "/api/config", { localVm: { mode: "shared", maxInstances: 2 } });
       vmState();
-      await waitForExit(child, { signal: "SIGTERM" });
-      await startServer();
     }
   }, 45_000);
 
@@ -458,8 +581,6 @@ describe("Group Local VM ownership on the real isolated server", () => {
       }
       await api("PATCH", "/api/config", { localVm: { mode: "shared", maxInstances: 2 } });
       vmState();
-      await waitForExit(child, { signal: "SIGTERM" });
-      await startServer();
     }
   });
 
@@ -491,6 +612,7 @@ describe("Group Local VM ownership on the real isolated server", () => {
     expect(downloaded.status).toBe(200);
     expect(await downloaded.text()).toBe("%PDF-fixture");
     rmSync(stateFile + ".exec");
+    vmState({ callWaitMs: 500 });
     await api("POST", `/api/bots/${bots[0].id}/computer/control`, { action: "take" });
     expect((await exec()).status).toBe(409);
     expect((await attach()).status).toBe(409);
@@ -786,6 +908,139 @@ describe("Group Local VM ownership on the real isolated server", () => {
     }
   });
 
+  it.each(["vm", "auto"])("keeps a chat's engine and its computer bearer from one message to the next on %s, and starts both over after Stop", async (place) => {
+    vmState({ containers: ["shared"] });
+    const { bot } = await api("POST", "/api/bots", { name: "Warm Local VM", modelSelection: NO_SCREEN });
+    const say = async (text: string) => {
+      rmSync(dumpFile, { force: true }); rmSync(finishFile, { force: true });
+      await api("POST", `/api/bots/${bot.id}/messages`, { text });
+      const turn: any = await dump();
+      return { engine: turn.pid as number, computer: computer(turn) };
+    };
+    const finish = async () => { writeFileSync(finishFile, "finish"); await idle(bot.id); };
+    try {
+      await api("PATCH", `/api/bots/${bot.id}`, { browser: false, ...(place === "vm" ? { computer: "vm" } : {}) });
+      await say("First question"); await finish();
+      const warm = await say("Second question");
+      expect(warm.engine).toBeTruthy();
+      expect(await check(warm.computer)).toEqual({ held: false, helpOpen: false });
+      await finish();
+      expect((await gate(warm.computer)).status).toBe(401);
+
+      vmState({ containers: ["shared"], ...(place === "vm" ? { stopped: ["shared"] } : {}) });
+      expect(await say("Third question")).toEqual(warm);
+      expect(await check(warm.computer)).toEqual({ held: false, helpOpen: false });
+
+      await api("POST", `/api/bots/${bot.id}/interrupt`, {}); await idle(bot.id);
+      expect((await gate(warm.computer)).status).toBe(401);
+      const fresh = await say("Fourth question");
+      expect(fresh.engine).not.toBe(warm.engine);
+      expect(fresh.computer.env.OMB_CONTROL_TOKEN).not.toBe(warm.computer.env.OMB_CONTROL_TOKEN);
+      expect((await gate(warm.computer)).status).toBe(401);
+      expect((await gate(fresh.computer)).status).toBe(200);
+    } finally {
+      writeFileSync(finishFile, "finish");
+      await api("POST", `/api/bots/${bot.id}/interrupt`, {}); await idle(bot.id);
+      await api("DELETE", `/api/bots/${bot.id}`);
+      vmState();
+    }
+  }, 40_000);
+
+  // The fake container runtime is a script run through its shebang.
+  it.skipIf(process.platform === "win32")("keeps a turn's computer calls out of the next turn: one that hangs is cured, and one still queued is never performed", async () => {
+    vmState({ containers: ["shared"] });
+    const bin = join(fixtureHome, "hanging-driver");
+    const calls = join(bin, "calls");
+    mkdirSync(bin);
+    writeFileSync(calls, "");
+    writeFileSync(join(bin, "podman"), `#!/usr/bin/env node
+require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === "tools/call") require("node:fs").appendFileSync(${JSON.stringify(calls)}, params.name + "\\n");
+  if (id == null || params?.name === "hang") return;
+  console.log(JSON.stringify({ jsonrpc: "2.0", id, result: method === "initialize" ? { protocolVersion: "2025-06-18", capabilities: {}, serverInfo: { name: "driver", version: "1" } } : { content: [{ type: "text", text: params.name }] } }));
+});
+`, { mode: 0o700 });
+    const { bot } = await api("POST", "/api/bots", { name: "Hanging desktop", modelSelection: NO_SCREEN });
+    const say = async (text: string) => {
+      rmSync(dumpFile, { force: true }); rmSync(finishFile, { force: true });
+      await api("POST", `/api/bots/${bot.id}/messages`, { text });
+      return computer(await dump());
+    };
+    const finish = async () => { writeFileSync(finishFile, "finish"); await idle(bot.id); };
+    const stop = async () => { await api("POST", `/api/bots/${bot.id}/interrupt`, {}); await idle(bot.id); };
+    let bridge: ChildProcess | undefined;
+    let hold: Promise<void> | undefined;
+    const holdingGate = createServer(async (request, response) => {
+      const status = hold && 503;
+      await hold;
+      const real = await fetch(new URL(request.url!, base), { headers: { authorization: request.headers.authorization! } });
+      response.writeHead(status ?? real.status, { "content-type": "application/json" });
+      response.end(await real.text());
+    });
+    await new Promise<void>((settle) => holdingGate.listen(0, "127.0.0.1", settle));
+    try {
+      await api("PATCH", `/api/bots/${bot.id}`, { computer: "vm", browser: false });
+      await say("Warm up"); await finish();
+      const mounted = await say("Look at the desktop");
+      // The computer server as the engine runs it: one process for as long as the engine lives.
+      const gateUrl = new URL(mounted.env.OMB_CONTROL_URL);
+      gateUrl.port = String((holdingGate.address() as AddressInfo).port);
+      bridge = spawn(mounted.command, mounted.args, { env: { ...process.env, ...mounted.env, OMB_CONTROL_URL: gateUrl.href, OMB_EXTRA_PATH: bin }, stdio: ["pipe", "pipe", "ignore"] });
+      const answers: any[] = [];
+      createInterface({ input: bridge.stdout! }).on("line", (line) => answers.push(JSON.parse(line)));
+      const write = (frame: Record<string, unknown>) => bridge!.stdin!.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
+      const answer = async (id: number) => (await until<any>(() => answers.find((frame) => frame.id === id), Boolean)).result;
+      const act = (id: number, name: string) => write({ id, method: "tools/call", params: { name, arguments: {} } });
+      write({ id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "engine", version: "1" } } });
+      await answer(1);
+      write({ method: "notifications/initialized" });
+      act(2, "look");
+      expect((await answer(2)).content[0].text).toBe("look");
+      act(3, "hang");
+      await until(() => readFileSync(calls, "utf8"), (log) => log.includes("hang"));
+      write({ method: "notifications/cancelled", params: { requestId: 3, reason: "timed out" } });
+      await finish();
+      act(4, "too late");
+      expect((await answer(4)).isError).toBe(true);
+
+      expect(await say("Go on")).toEqual(mounted);
+      act(5, "look again");
+      expect((await answer(5)).content[0].text).toBe("look again");
+      act(6, "click");
+      expect((await answer(6)).content[0].text).toBe("click");
+      expect((await answer(3)).isError).toBe(true);
+      expect(answers.filter((frame) => frame.id === 3)).toHaveLength(1);
+
+      const leaveQueued = async (id: number, end: () => Promise<void>) => {
+        let release!: () => void;
+        hold = new Promise((settle) => { release = settle; });
+        act(id, "look");
+        act(id + 1, "leftover");
+        write({ id: id + 2, method: "ping" });
+        await answer(id + 2);
+        await end();
+        const next = await say("Next");
+        hold = undefined;
+        release();
+        expect((await answer(id + 1)).content[0].text).toBe(CONTROL_TURN_ENDED);
+        return next;
+      };
+      expect(await leaveQueued(7, finish)).toEqual(mounted);
+      act(10, "press");
+      expect((await answer(10)).content[0].text).toBe("press");
+      expect(await leaveQueued(11, stop)).not.toEqual(mounted);
+      expect(readFileSync(calls, "utf8").trim().split("\n")).toEqual(["look", "hang", "look again", "click", "press"]);
+    } finally {
+      bridge?.kill();
+      holdingGate.close();
+      writeFileSync(finishFile, "finish");
+      await api("POST", `/api/bots/${bot.id}/interrupt`, {}); await idle(bot.id);
+      await api("DELETE", `/api/bots/${bot.id}`);
+      vmState();
+    }
+  }, 40_000);
+
   it.each(["shared", "per-bot"])("recovers a direct %s VM after a missing completion", async (mode) => {
     vmState();
     await api("PATCH", "/api/config", { localVm: { mode, maxInstances: 2 } });
@@ -1060,7 +1315,25 @@ describe("Group Local VM ownership on the real isolated server", () => {
     const c = computer(await dump());
     const body = await (await gate(c)).json();
     expect(body).toEqual({ held: false, helpOpen: false });
+    const since = async (takes: number | "") => (await fetch(`${c.env.OMB_CONTROL_URL}&takes=${takes}`, { headers: { authorization: `Bearer ${c.env.OMB_CONTROL_TOKEN}` } })).json() as any;
+    const free = await since("");
+    expect(free).toEqual({ held: false, helpOpen: false, takeSequence: expect.any(Number), turn: expect.any(Number) });
+    const { bot: other } = await api("POST", "/api/bots", { name: "On another computer" });
+    await api("PATCH", `/api/bots/${other.id}`, { computer: "cloud" });
+    const takeAndHandBack = async (botId: string) => { for (const action of ["take", "release"]) await api("POST", `/api/bots/${botId}/computer/control`, { action }); };
+    await takeAndHandBack(other.id);
+    expect((await since("")).takeSequence).toBeGreaterThan(free.takeSequence);
+    expect(await since(free.takeSequence)).toEqual(free);
+    await takeAndHandBack(bots[0].id);
+    expect(await since(free.takeSequence)).toEqual({ held: true, helpOpen: false, blockedReason: CONTROL_HANDED_BACK });
+    await api("DELETE", `/api/bots/${other.id}`);
+    const standing = async (running: number, takes: number) => (await fetch(`${c.env.OMB_CONTROL_URL}&running=${running}&takes=${takes}`, { headers: { authorization: `Bearer ${c.env.OMB_CONTROL_TOKEN}` } })).json();
+    const now = await since("");
+    expect(await standing(Date.now(), now.takeSequence)).toEqual({ standing: "on" });
+    expect(await standing(Date.now(), free.takeSequence)).toEqual({ standing: "person" });
+    expect(await standing(free.turn, now.takeSequence)).toEqual({ standing: "ended" });
     await stop(group.id); await idle(bots[0].id);
+    expect(await standing(Date.now(), now.takeSequence)).toEqual({ error: expect.any(String) });
   });
 
   describe("with a 2 s computer wait", () => {
@@ -1145,6 +1418,39 @@ describe("Group Local VM ownership on the real isolated server", () => {
         vmState();
       }
     }, 60_000);
+
+    it("tells a waiting turn its queue place without naming the private task that holds the computer, then parks it without a failure", async () => {
+      vmState({ callWaitMs: 500 }); rmSync(dumpFile, { force: true }); rmSync(finishFile, { force: true });
+      const { bot: holder } = await api("POST", "/api/bots", { name: "Payroll Holder", computer: "vm", browser: false });
+      const { bot: auto } = await api("POST", "/api/bots", { name: "Queued Auto", browser: false });
+      const secret = "Private payroll review";
+      try {
+        await api("POST", `/api/bots/${auto.id}/messages`, { text: "Take a screenshot when free" });
+        const autoComputer = computer(await dump());
+        rmSync(dumpFile, { force: true });
+        const { task } = await api("POST", `/api/bots/${holder.id}/tasks`, { title: secret });
+        await api("POST", `/api/bots/${holder.id}/messages`, { text: "Hold the VM", threadId: task.threadId });
+        expect((await gate(computer(await dump()))).status).toBe(200);
+
+        const busy = await check(autoComputer);
+        expect(busy.blockedReason).toMatch(/^Another thread is using this computer\. This call was not performed\. No screen or app state was checked\. This turn is 1st in line/);
+        // Long enough to sit out the rest of the 2 s.
+        vmState();
+        const parked = await check(autoComputer);
+        expect(parked.blockedReason).toBe("This turn waited 2 seconds for this computer without getting it, so this call was NOT performed. Stop calling the computer tools now; nothing is broken.");
+        for (const said of [busy.blockedReason, parked.blockedReason]) {
+          expect(said).not.toContain(secret);
+          expect(said).not.toContain("Payroll Holder");
+          expect(said).not.toMatch(/could not be started|could not claim/);
+        }
+        // The person still sees who held it.
+        expect(await activityRows(auto.threadId, "Payroll Holder")).toBeGreaterThan(0);
+      } finally {
+        writeFileSync(finishFile, "finish");
+        for (const bot of [auto, holder]) { await api("POST", `/api/bots/${bot.id}/interrupt`, {}); await idle(bot.id); await api("DELETE", `/api/bots/${bot.id}`); }
+        vmState();
+      }
+    }, 60_000);
   });
 
   it("runs a screen-less Auto turn to completion while another thread holds the Local VM (issue #1361 AC1)", async () => {
@@ -1194,13 +1500,14 @@ describe("Group Local VM ownership on the real isolated server", () => {
       const holderComputer = computer(await dump());
       expect(holderComputer).toBeTruthy();
       expect((await gate(holderComputer)).status).toBe(200);
+      vmState({ callWaitMs: 1_000 });
       const started = Date.now();
       const first = await check(autoComputer);
       expect(first.held).toBe(true);
       expect(first.blockedReason).toMatch(/^Another thread is using this computer\. This call was not performed\. No screen or app state was checked\. This turn is 1st in line/);
       expect(first.blockedReason).not.toContain("VM holder");
       expect(controlRefusal(first)).not.toBe(CONTROL_REFUSAL_PLAIN);
-      expect(Date.now() - started).toBeGreaterThanOrEqual(CALL_WAIT_MS - 200);
+      expect(Date.now() - started).toBeGreaterThanOrEqual(800);
       await until(async () => {
  const state = await api("GET", "/api/bots?messages=30");
         return (state.bots.find((b: any) => b.id === auto.id)?.messages ?? [])
@@ -1221,48 +1528,13 @@ describe("Group Local VM ownership on the real isolated server", () => {
     }
   });
 
-  it("tells a waiting turn its queue place without naming the private task that holds the computer, then parks it without a failure", async () => {
-    await waitForExit(child, { signal: "SIGTERM" });
-    await startServer(5_000);
-    vmState(); rmSync(dumpFile, { force: true }); rmSync(finishFile, { force: true });
-    const { bot: holder } = await api("POST", "/api/bots", { name: "Payroll Holder", computer: "vm", browser: false });
-    const { bot: auto } = await api("POST", "/api/bots", { name: "Queued Auto", browser: false });
-    const secret = "Private payroll review";
-    try {
-      await api("POST", `/api/bots/${auto.id}/messages`, { text: "Take a screenshot when free" });
-      const autoComputer = computer(await dump());
-      rmSync(dumpFile, { force: true });
-      const { task } = await api("POST", `/api/bots/${holder.id}/tasks`, { title: secret });
-      await api("POST", `/api/bots/${holder.id}/messages`, { text: "Hold the VM", threadId: task.threadId });
-      expect((await gate(computer(await dump()))).status).toBe(200);
-
-      const busy = await check(autoComputer);
-      expect(busy.blockedReason).toMatch(/^Another thread is using this computer\. This call was not performed\. No screen or app state was checked\. This turn is 1st in line/);
-      const parked = await check(autoComputer);
-      expect(parked.blockedReason).toBe("This turn waited 5 seconds for this computer without getting it, so this call was NOT performed. Stop calling the computer tools now; nothing is broken.");
-      for (const said of [busy.blockedReason, parked.blockedReason]) {
-        expect(said).not.toContain(secret);
-        expect(said).not.toContain("Payroll Holder");
-        expect(said).not.toMatch(/could not be started|could not claim/);
-      }
-      // The person still sees who held it.
-      expect(await activityRows(auto.threadId, "Payroll Holder")).toBeGreaterThan(0);
-    } finally {
-      writeFileSync(finishFile, "finish");
-      for (const bot of [auto, holder]) { await api("POST", `/api/bots/${bot.id}/interrupt`, {}); await idle(bot.id); await api("DELETE", `/api/bots/${bot.id}`); }
-      vmState();
-      await waitForExit(child, { signal: "SIGTERM" });
-      await startServer();
-    }
-  }, 60_000);
-
   it("says its own desktop is not ready, not that another thread has it, while nobody holds it", async () => {
     vmState(); rmSync(dumpFile, { force: true }); rmSync(finishFile, { force: true });
     const { bot: auto } = await api("POST", "/api/bots", { name: "Slow desktop Auto", browser: false });
     try {
       await api("POST", `/api/bots/${auto.id}/messages`, { text: "Take a screenshot" });
       const autoComputer = computer(await dump());
-      vmState({ blockedTarget: "shared" });
+      vmState({ blockedTarget: "shared", callWaitMs: 500 });
       const first = await check(autoComputer);
       expect(first.blockedReason).toMatch(/^This computer is not ready for this turn yet, so this call was NOT performed\./);
       expect(first.blockedReason).not.toContain("Another thread");
@@ -1284,9 +1556,11 @@ describe("Group Local VM ownership on the real isolated server", () => {
       rmSync(dumpFile, { force: true });
       await api("POST", `/api/bots/${holder.id}/messages`, { text: "Hold the VM" });
       expect((await gate(computer(await dump()))).status).toBe(200);
+      vmState({ callWaitMs: 500 });
       expect((await check(autoComputer)).blockedReason).toMatch(/^Another thread is using this computer\./);
-      vmState({ blockedTarget: "shared" });
+      vmState({ blockedTarget: "shared", callWaitMs: 500 });
       await api("POST", `/api/bots/${holder.id}/interrupt`, {}); await idle(holder.id);
+      await until(() => activityRows(auto.threadId, "Computer free"), count => count > 0);
       const seated = await check(autoComputer);
       expect(seated.blockedReason).toMatch(/^This computer is not ready for this turn yet, so this call was NOT performed\. It may still be starting/);
     } finally {

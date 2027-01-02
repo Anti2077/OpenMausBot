@@ -67,6 +67,18 @@ describe("first-conversation spotlights", () => {
     expect(render(false)?.type).toBe(Spotlight);
   });
 
+  it("explain the card that connects an app, and none that says an app was signed out", () => {
+    const withCard = (signedOut?: true) => {
+      fixture.values = [];
+      (store.state.bots as Array<{ messages: unknown[] }>)[0]!.messages = [{ kind: "connector", connector: { slug: "gmail", label: "Gmail", status: "required", resumeKey: "k1", signedOut } }];
+      render(false);
+      for (const effect of fixture.effects) effect();
+      return render(false)?.type;
+    };
+    expect(withCard()).toBe(Spotlight);
+    expect(withCard(true)).toBeUndefined();
+  });
+
   it("let the approval tip go once the approval it explains is answered", () => {
     store.api.mockResolvedValue({});
     render(false);
@@ -90,10 +102,10 @@ describe("first-conversation spotlights", () => {
     expect(render(false)?.type).toBe(Spotlight);
   });
 
-  it("wait while the welcome is open or the app tour runs from Settings", () => {
-    for (const busy of [{ welcomeOpen: true }, { tourOpen: true }]) {
+  it("wait while the welcome is open, the app tour runs from Settings or the Skills window covers the chat", () => {
+    for (const busy of [{ welcomeOpen: true }, { tourOpen: true }, { skillsFinder: {} }]) {
       fixture.values = [];
-      store.state = { ...store.state, welcomeOpen: false, tourOpen: false, ...busy };
+      store.state = { ...store.state, welcomeOpen: false, tourOpen: false, skillsFinder: undefined, ...busy };
       render(false);
       for (const effect of fixture.effects) effect();
       expect(render(false), JSON.stringify(busy)).toBeNull();

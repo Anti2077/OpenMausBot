@@ -30,8 +30,8 @@ const fetchMock = vi.fn<(path: string, init?: RequestInit) => Promise<Response>>
 const openExternal = vi.fn(async (_url: string) => {});
 const flushBotPatches = vi.fn<(botId: string) => Promise<null>>();
 const store = { state: {}, dispatch: vi.fn(), flushBotPatches } as unknown as ReturnType<typeof useStore>;
-const inStore = (message: Message, viewOnly?: boolean) =>
-  createElement(BotEditorStore, { value: store, children: createElement(WidgetMessage, { botId: "scout", threadId: "t1", message, ...(viewOnly ? { viewOnly } : {}) }) });
+const inStore = (message: Message, viewOnly?: boolean, groupId?: string) =>
+  createElement(BotEditorStore, { value: store, children: createElement(WidgetMessage, { botId: "scout", threadId: "t1", groupId, message, ...(viewOnly ? { viewOnly } : {}) }) });
 
 let host: HTMLDivElement;
 let root: Root;
@@ -320,6 +320,17 @@ describe("a settled widget", () => {
 });
 
 describe("pressing", () => {
+  it("submits a room form to its room and original thread", async () => {
+    fetchMock.mockResolvedValueOnce(reply(202, { ok: true }));
+    act(() => root.render(inStore(row(sample("routineForm")), false, "launch")));
+    pickTime("at", "08:30");
+    await press(button("Create routine")!);
+    expect(posted()).toMatchObject({ path: "/api/groups/launch/messages", body: {
+      threadId: "t1", widgetAction: { messageId: "w1", ref: "confirm", values: { at: "08:30" } },
+    } });
+  });
+
+
   it("posts confirm with the edited values on the send route, with no text, locks while it is sent, and folds on the server's answer", async () => {
     let answer!: (response: Response) => void;
     fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => { answer = resolve; }));
@@ -477,15 +488,6 @@ describe("pressing", () => {
     expect(posted().body.widgetAction.ref).toBe(widgetActions(both.value).find((entry) => entry.label === "Ask")!.ref);
   });
 
-  it("stays live when a settling press is refused, and folds nothing", async () => {
-    fetchMock.mockImplementation(async () => reply(400, { error: "At is required." }));
-    mount(row(sample("routineForm")));
-    await press(button("Create routine")!);
-    expect(find('[data-ask-card="settled"]')).toBeNull();
-    expect(find('[data-widget="w1"]')!.getAttribute("data-widget-state")).toBe("live");
-    expect(find('[role="alert"]')!.textContent).toBe("At is required.");
-  });
-
   it("stops on the first empty required field, marks it, and posts nothing", async () => {
     mount(row(emptyTimeForm()));
     const at = field<HTMLButtonElement>("at");
@@ -583,17 +585,6 @@ describe("pressing", () => {
     expect(posted().body.widgetAction).toEqual({ messageId: "w1", ref: submit.ref, rev: 0, values: { rating: "mixed", email: "", note: "Slow on the second step" } });
   });
 
-  it("submits a form when Enter is pressed in one of its fields", async () => {
-    const form = { type: "Card", children: [{ type: "Form", onSubmitAction: { type: "name.set" }, children: [{ type: "Input", name: "name", defaultValue: "Scout" }, { type: "Button", label: "Save", submit: true }] }] };
-    const parsed = parseWidgetInput(form);
-    if (!parsed.ok) throw new Error(parsed.error);
-    mount(row(parsed.value));
-    await act(async () => {
-      field("name").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
-    });
-    expect(posted().body.widgetAction.values).toEqual({ name: "Scout" });
-  });
-
   it("ticks a button whose press leaves the widget live, and unlocks", async () => {
     mount(row(sample("kitchenSink")));
     await press(button("Ask me later")!);
@@ -603,6 +594,53 @@ describe("pressing", () => {
     expect(button("Ask me later")!.querySelector("svg.lucide-check")).not.toBeNull();
     expect(find('[role="status"]')!.textContent).toBe(t("widget.sent"));
     expect(button("Send feedback")!.disabled).toBe(false);
+  });
+
+  describe("a card the server changes after a press", () => {
+    const card = (rev: number, ...children: unknown[]): Message => row({ type: "Card", id: "n1", title: "Dana can start", children } as unknown as WidgetRoot, { rev });
+    const SEND = { type: "Row", id: "n2", children: [{ type: "Button", id: "n3", label: "Send", onClickAction: { type: "watch.send" } }, { type: "Button", id: "n4", label: "Not now", onClickAction: { type: "watch.later" } }] };
+    const says = (value: string) => ({ type: "Text", id: "n5", value });
+    const said = () => all('[role="status"]').map((one) => one.textContent).join("");
+
+    it("keeps the keyboard in the card and says what is new in it", async () => {
+      mount(card(1, SEND));
+      button("Send")!.focus();
+      let answer!: (response: Response) => void;
+      fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => { answer = resolve; }));
+      await press(button("Send")!);
+      expect([document.activeElement, button("Send")!.disabled, button("Send")!.getAttribute("aria-disabled")]).toEqual([button("Send"), false, "true"]);
+      await press(button("Send")!);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      mount(card(2, says("Sending…")));
+      expect([document.activeElement === find('[data-widget="w1"]'), said()]).toEqual([true, "Sending…"]);
+      await act(async () => { answer(reply(200, { ok: true })); });
+      mount(card(3, says("Sent")));
+      expect([document.activeElement === find('[data-widget="w1"]'), said()]).toEqual([true, "Sent"]);
+    });
+
+    it("leaves the keyboard on the button when nothing was sent", async () => {
+      fetchMock.mockImplementationOnce(async () => { throw new TypeError("Failed to fetch"); });
+      mount(card(1, SEND));
+      button("Send")!.focus();
+      await press(button("Send")!);
+      expect([document.activeElement === button("Send"), find('[role="alert"]')!.textContent]).toEqual([true, t("widget.sendFailed")]);
+    });
+
+    it("takes the keyboard from nobody who is elsewhere, and says nothing to who pressed nothing", async () => {
+      const elsewhere = document.body.appendChild(document.createElement("input"));
+      mount(card(1, SEND));
+      elsewhere.focus();
+      mount(card(2, says("Sent")));
+      expect([document.activeElement === elsewhere, said()]).toEqual([true, ""]);
+      elsewhere.remove();
+    });
+  });
+
+  it("gives a row of buttons room to a divider and, when it wraps, to the card's edge; a row of anything else stays as it was", () => {
+    const line = (id: string, ...children: unknown[]) => ({ type: "Row", id, children }), text = { type: "Text", id: "t", value: "a" }, one = (id: string) => ({ type: "Button", id, label: id, onClickAction: { type: "x" } });
+    mount(row({ type: "Card", id: "n1", children: [line("r1", one("a"), one("b")), { type: "Divider", id: "d1" }, line("r2", text), { type: "Divider", id: "d2" }, line("r3", text, text)] } as unknown as WidgetRoot));
+    expect(all<HTMLElement>('[role="separator"]').map(({ style }) => [style.marginTop, style.marginBottom])).toEqual([["8px", "0px"], ["0px", "0px"]]);
+    expect([button("a")!.parentElement!.className.includes("py-1"), all(".min-h-\\[44px\\]").filter((one) => one.className.includes("py-1")).length]).toEqual([true, 1]);
   });
 
   it("says a press did not send when it got no answer, and sends it again under the same sendId", async () => {

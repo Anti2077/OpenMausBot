@@ -4,10 +4,12 @@
 import { z } from "zod";
 
 import { managedComposioBrokerOff } from "../electron/managed-composio.mjs";
+import { freshConnectionHeaders } from "./transient-retry.ts";
 
 export { managedComposioBrokerOff };
 
 let managedBrokerAccess: { url: string; token: string } | null | undefined;
+let managedBrokerRetrying = false;
 
 const managedBrokerMessageSchema = z.record(z.string(), z.unknown());
 const managedBrokerToken = /^[0-9a-f]{64}$/;
@@ -33,11 +35,13 @@ export function applyManagedBrokerMessage(message: unknown): boolean {
   ) {
     return false;
   }
-  setManagedBrokerAccess(parsed.data.access);
+  setManagedBrokerAccess(parsed.data.access, parsed.data.retrying === true);
   return true;
 }
 
-export function setManagedBrokerAccess(access: unknown): void {
+/** `retrying`: whoever registers this host is still trying, so a missing access is not for the person to fix. */
+export function setManagedBrokerAccess(access: unknown, retrying = false): void {
+  managedBrokerRetrying = retrying && access === null;
   if (access === null) {
     managedBrokerAccess = null;
     return;
@@ -45,6 +49,8 @@ export function setManagedBrokerAccess(access: unknown): void {
   const parsed = z.object({ url: z.string().url(), token: z.string().regex(managedBrokerToken) }).strict().parse(access);
   managedBrokerAccess = { url: normalizeManagedBrokerUrl(parsed.url), token: parsed.token };
 }
+
+export const brokerRetrying = (): boolean => managedBrokerRetrying;
 
 export type BrokerAccess = { url: string; token: string }; // `as` below: a Team Cloud member's own installation, never a project key
 export function brokerAccess(): BrokerAccess | null {
@@ -72,7 +78,7 @@ export async function eraseManagedBrokerInstallation(clearStored?: () => void): 
   for (let call = 0; call < ERASE_MAX_CALLS; call += 1) {
     const response = await fetch(`${access.url}/v1/installation`, {
       method: "DELETE",
-      headers: { authorization: `Bearer ${access.token}` },
+      headers: freshConnectionHeaders({ authorization: `Bearer ${access.token}` }),
       redirect: "error",
       signal: AbortSignal.timeout(ERASE_CALL_TIMEOUT_MS),
     });

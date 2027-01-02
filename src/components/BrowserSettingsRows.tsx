@@ -53,7 +53,7 @@ export function BuiltInBrowserRow() {
         : t("settings.browser.offShort")
         : browserBlockedOnWindows
         ? t("settings.experimental.browserWindows")
-        : browserInstallable ? (browser ? t("settings.browser.installsFirst") : t("settings.browser.notInstalledShort"))
+        : browserInstallable ? (browser ? t("settings.browser.notInstalledShort") : t("settings.browser.offShort"))
         : browserUnavailableReason(state.config)}
     message={withoutChrome || error ? <>
       {withoutChrome && <p>{t("settings.browser.noChromeFix", { app: productName() })}{myChrome && ` ${t("settings.browser.noChromeMyChrome")}`}</p>}
@@ -67,6 +67,32 @@ export function BuiltInBrowserRow() {
           onClick={() => void save({ features: { browser: !browser } })}
           className="disabled:cursor-wait disabled:opacity-50"
       />
+    </SettingRow>
+  );
+}
+
+/** Which installed browser bots use; shown only where there is a choice. */
+export function BotBrowserRow() {
+  const state = useStoreSelector((s) => ({ config: s.config }), sameFields);
+  const { saving, error, save } = useConfigSave();
+  const brave = state.config?.browserEngine?.brave;
+  if (!brave || !builtInBrowserEnabled(state.config)) return null;
+
+  return (
+    <SettingRow
+      title={t("settings.browser.app")}
+      subtitle={brave.installed ? t("settings.browser.appHint") : t("settings.browser.braveMissing")}
+      message={error ? <p role="alert" className="text-danger">{error}</p> : null}
+    >
+      <Select
+        aria-label={t("settings.browser.app")}
+        value={brave.chosen ? "brave" : "auto"}
+        disabled={saving}
+        onChange={(event) => void save({ browserEngine: { browser: event.target.value } })}
+      >
+        <option value="auto">{t("settings.browser.appAuto")}</option>
+        <option value="brave">Brave</option>
+      </Select>
     </SettingRow>
   );
 }

@@ -41,11 +41,11 @@ export function isStatusActivity(message: Message): boolean {
 export function isToolStep(message: Message): message is Message & { tool: NonNullable<Message["tool"]> } {
   const tool = message.tool;
   if (message.kind !== "activity" || !tool) return false;
-  if (message.comm || message.threadRef || message.relay || message.handoffRefused || message.checkBack || message.dataResult || isStatusActivity(message)) return false;
+  if (message.comm || message.threadRef || message.relay || message.handoffRefused || message.checkBack || message.appFollow || message.dataResult || isStatusActivity(message)) return false;
   return failedTurnCause(tool.name) === null;
 }
 
-function foldable(message: Message): boolean {
+export function foldable(message: Message): boolean {
   return isToolStep(message) && message.tool.ok === true;
 }
 

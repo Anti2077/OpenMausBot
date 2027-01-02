@@ -1,8 +1,10 @@
 import type { ExecFileOptions } from "node:child_process";
-import { dirname } from "node:path";
+import { accessSync, constants, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
 
-import { enginesBinDir, installNpmEngine } from "./engine-install.ts";
-import { findCliCandidates } from "./env-path.ts";
+import { enginesBinDir, installNpmEngine, npmModulesIn } from "./engine-install.ts";
+import { augmentedPath, findCliCandidates } from "./env-path.ts";
+import { imagePrefix } from "./image-engines.ts";
 import { describeSpawnFailure, execCli } from "./procs.ts";
 
 type ExecCli = (
@@ -24,14 +26,36 @@ export function isAppInstalledClaude(cli: string, binDir: string = enginesBinDir
   return resolved !== undefined && dirname(resolved) === binDir;
 }
 
+/** The copy that came with this server's own Node (a Cloud home's or server image's, installed as root at build time), when
+ * this user may not change it: `claude update` always fails there. A configured path keeps running whatever it names, so
+ * it is never replaced by a copy in the app's folder. */
+export function isReadOnlyImageClaude(cli: string, prefix: string = imagePrefix(), platform: NodeJS.Platform = process.platform): boolean {
+  if (platform === "win32" || /[/\\]/.test(cli)) return false;
+  const resolved = findCliCandidates(cli)[0];
+  if (resolved === undefined) return false;
+  try {
+    const modules = realpathSync(npmModulesIn(prefix, platform));
+    if (!realpathSync(resolved).startsWith(`${join(modules, CLAUDE_CODE_PACKAGE)}/`)) return false;
+    try {
+      accessSync(dirname(join(modules, CLAUDE_CODE_PACKAGE)), constants.W_OK);
+      return false;
+    } catch {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+}
+
 export interface AppCopy {
+  /** The app installs the newer copy into its own folder, which goes first on PATH, instead of running `claude update`. */
   owns: (cli: string) => boolean;
-  reinstall: (cli: string, env: NodeJS.ProcessEnv) => Promise<void>;
+  reinstall: (cli: string, env: NodeJS.ProcessEnv, stopped?: () => boolean) => Promise<void>;
 }
 
 const appCopy: AppCopy = {
-  owns: (cli) => isAppInstalledClaude(cli),
-  reinstall: (cli, env) => installNpmEngine(CLAUDE_CODE_PACKAGE, { cli, env }),
+  owns: (cli) => isAppInstalledClaude(cli) || isReadOnlyImageClaude(cli),
+  reinstall: (cli, env, stopped) => installNpmEngine(CLAUDE_CODE_PACKAGE, { cli, env, stopped }),
 };
 
 function stderrOf(error: unknown): string {
@@ -84,10 +108,14 @@ export async function updateClaudeCli(
   env: NodeJS.ProcessEnv,
   execute: ExecCli = execCli,
   own: AppCopy = appCopy,
+  disabled: () => boolean = () => false,
 ): Promise<{ version: string }> {
+  if (disabled()) throw new Error("Claude is disabled, so it was not updated.");
   if (own.owns(cli)) {
     try {
-      await own.reinstall(cli, env);
+      await own.reinstall(cli, env, disabled);
+      // The first copy in the app's folder only now joins PATH; the caller's PATH still finds the one it replaces.
+      env = { ...env, PATH: augmentedPath() };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       throw new Error(`Claude update failed: ${message}`);
@@ -105,6 +133,7 @@ export async function updateClaudeCli(
     }
   }
 
+  if (disabled()) throw new Error("Claude was disabled during the update, so its new version was not checked.");
   try {
     const stdout = await run(execute, cli, ["--version"], {
       env,

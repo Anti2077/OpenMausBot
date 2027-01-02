@@ -101,7 +101,9 @@ export function WidgetButton({ actionRef, label, look, iconStart, iconEnd, block
     <button
       type="button"
       data-widget-ref={actionRef}
-      disabled={disabled || !widgetCanPress(form, entry)}
+      // Not the one just pressed: a disabled button loses the keyboard focus.
+      disabled={disabled || !(pending || widgetCanPress(form, entry))}
+      aria-disabled={pending || undefined}
       aria-busy={pending || undefined}
       aria-label={label ? undefined : entry?.label}
       title={[label, widgetActionUrl(entry)].filter(Boolean).join("\n") || undefined}
@@ -127,8 +129,6 @@ export const WIDGET_BARE =
   "h-9 min-w-0 max-w-full cursor-pointer rounded-lg border border-transparent bg-transparent text-[14px] font-medium leading-5 text-ink enabled:hover:bg-ink/[0.07] disabled:cursor-not-allowed disabled:opacity-60 aria-[invalid=true]:border-danger";
 export const WIDGET_FIELD_ACTION =
   "flex size-7 shrink-0 items-center justify-center rounded-full text-ink-tertiary hover:bg-ink/[0.07] hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus";
-
-export type WidgetFieldControl = ReturnType<typeof useWidgetField>;
 
 export function useWidgetField(node: WidgetNode) {
   const form = useWidgetForm();

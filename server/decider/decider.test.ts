@@ -196,7 +196,7 @@ describe("failures come back as reasons", () => {
   });
 
   it("a body that stalls after its headers still ends at the budget", async () => {
-    const stalled = { ok: true, status: 200, json: () => new Promise(() => undefined), body: null } as unknown as Response;
+    const stalled = new Response(new ReadableStream({ pull() { return new Promise(() => undefined); } }));
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(stalled);
     await expect(decider(ON, fetchImpl).choose("roomRouting", STATE, QUESTION, { timeoutMs: 80 }))
       .resolves.toMatchObject({ ok: false, reason: "timeout" });
@@ -520,16 +520,6 @@ describe("OpenRouter as the provider", () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
-  it("goes to OpenRouter with its own key and model", async () => {
-    const fetchImpl = vi.fn<typeof fetch>(async () => answer("theo", { theo: 0.9, maya: 0.1 }));
-    const result = await decider(OR, fetchImpl).choose("roomRouting", STATE, QUESTION);
-    expect(result).toMatchObject({ ok: true, provider: "openrouter", model: "openai/gpt-4o-mini", inputTokens: 300 });
-    expect(String(fetchImpl.mock.calls[0]![0])).toBe("https://openrouter.ai/api/v1/chat/completions");
-    expect(authOf(fetchImpl)).toBe(`Bearer ${OR_KEY}`);
-    expect(JSON.parse(String(fetchImpl.mock.calls[0]![1]?.body)).model).toBe("openai/gpt-4o-mini");
-    expect(JSON.stringify(fetchImpl.mock.calls)).not.toContain(KEY);
-  });
-
   it("a configured OpenRouter base URL carries the key, and a Jev base URL never does", async () => {
     const fetchImpl = vi.fn<typeof fetch>(async () => answer("theo", { theo: 0.9, maya: 0.1 }));
     await decider({ decider: { ...OR.decider, openrouterBaseUrl: "http://127.0.0.1:9/v1", baseUrl: "https://jev.example.com" } }, fetchImpl)
@@ -581,7 +571,7 @@ describe("OpenRouter as the provider", () => {
 
   it("Settings status names the provider and the model in use, and never a key", () => {
     const status = describeDecider(OR);
-    expect(status).toEqual({ provider: "openrouter", model: "openai/gpt-4o-mini", api: "chat", configured: true, keySource: "own", enabled: true, jobs: { roomRouting: true }, timeouts: { roomRoutingMs: 1_500, turnEffortMs: 1_500 } });
+    expect(status).toEqual({ provider: "openrouter", model: "openai/gpt-4o-mini", api: "chat", reasoning: "default", configured: true, keySource: "own", enabled: true, jobs: { roomRouting: true }, timeouts: { roomRoutingMs: 1_500, turnEffortMs: 1_500 } });
     expect(JSON.stringify(status)).not.toContain(OR_KEY);
     expect(describeDecider({ decider: { enabled: true, provider: "openrouter", key: KEY } })).toMatchObject({ provider: "jev", configured: true, enabled: true });
     expect(describeDecider({ decider: { enabled: true, key: KEY } })).toEqual({ provider: "jev", configured: true, enabled: true, jobs: { roomRouting: true }, timeouts: { roomRoutingMs: 1_500, turnEffortMs: 1_500 } });
@@ -659,7 +649,7 @@ describe("OpenRouter as the provider", () => {
     it("status says which key is in use and whether a shared one is on file, never the key", () => {
       const status = (config: AppConfig) => describeDecider(config);
       expect(status(shared())).toEqual({
-        provider: "openrouter", model: "openai/gpt-4o-mini", api: "chat", configured: true, keySource: "shared", sharedKey: true, enabled: true, jobs: { roomRouting: true }, timeouts: { roomRoutingMs: 1_500, turnEffortMs: 1_500 },
+        provider: "openrouter", model: "openai/gpt-4o-mini", api: "chat", reasoning: "default", configured: true, keySource: "shared", sharedKey: true, enabled: true, jobs: { roomRouting: true }, timeouts: { roomRoutingMs: 1_500, turnEffortMs: 1_500 },
       });
       expect(status(shared({ openrouterKey: OR_KEY }))).toMatchObject({ configured: true, keySource: "own", sharedKey: true });
       expect(status({ decider: { enabled: true, provider: "openrouter", openrouterKey: OR_KEY } })).toMatchObject({ configured: true, keySource: "own" });

@@ -96,7 +96,7 @@ describe("switching this computer's automations off for a move", () => {
     const posts: WaitNotice[] = [], followUps: string[] = [], cards: string[][] = [];
     const waits = new WaitManager({
       file: join(dataDir(), "waits.json"), now: () => clock, probes: { stamp: async (path) => (present.has(path) ? { size: 1, mtimeMs: 1 } : null) },
-      sourceAlive: () => true, botBusy: () => false,
+      sourceAlive: () => true, botBusy: () => false, watchedThreadBusy: () => undefined,
       post: (_wait, notice) => { if (chatBusy) return false; posts.push(notice); return true; },
       followUp: (wait) => { followUps.push(wait.label); },
       showCard: (wait) => `card-${wait.id}`,
@@ -113,7 +113,7 @@ describe("switching this computer's automations off for a move", () => {
     await waits.tick();
     expect(waits.all().map((wait) => [wait.label, wait.ending?.status])).toEqual([["the report", undefined], ["the build", "fired"]]);
 
-    const automations: MoveAutomations = { routines: () => null, calls: () => null, webhooks: () => null, appEvents: () => null, waits: () => waits };
+    const automations: MoveAutomations = { routines: () => null, calls: () => null, webhooks: () => null, appEvents: () => null, appWatch: () => null, waits: () => waits };
     expect(await switchAutomationsOff(automations, new Set(["routine:r1"])), "only what is named").toEqual([]);
     expect(waits.all()).toHaveLength(2);
     expect(await switchAutomationsOff(automations)).toEqual([`wait:${report}`, `wait:${build}`]);

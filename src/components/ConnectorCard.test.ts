@@ -4,9 +4,10 @@ import { describe, expect, it } from "vitest";
 
 import type { Message } from "@/state/store";
 import { t } from "@/lib/i18n";
+import { inStore } from "@/testing/in-store";
 import { ConnectorCard } from "./ConnectorCard";
 
-const view = (connector: Partial<NonNullable<Message["connector"]>>) => renderToStaticMarkup(createElement(ConnectorCard, {
+const view = (connector: Partial<NonNullable<Message["connector"]>>) => renderToStaticMarkup(inStore(createElement(ConnectorCard, {
   botId: "atlas",
   threadId: "thread",
   message: {
@@ -16,7 +17,7 @@ const view = (connector: Partial<NonNullable<Message["connector"]>>) => renderTo
     at: 1,
     connector: { slug: "github", label: "GitHub", description: "Read pull requests", status: "required", resumeKey: "resume1", ...connector },
   },
-}));
+})));
 
 describe("ConnectorCard ask card", () => {
   it("asks for the sign-in in the shared ask card, the app its title in clear ink", () => {
@@ -72,6 +73,17 @@ describe("ConnectorCard ask card", () => {
     expect(composio).not.toContain("Sign in to");
     expect(composio).toContain(t("connectors.card.signInHint"));
     expect(composio).not.toContain(t("connectors.card.mcpSignInHint"));
+  });
+
+  it("offers Reconnect for an app that was signed out, and speaks of no paused task", () => {
+    const description = "Gmail is signed out, so “Morning mail” can't use it.";
+    const html = view({ slug: "gmail", label: "Gmail", description, signedOut: true });
+    for (const text of ["Gmail is signed out, so", t("connectors.action.reconnect"), t("connectors.card.signedOut"), t("connectors.card.signInHint")]) expect(html).toContain(text);
+    for (const text of [t("connectors.card.connectSecurely"), t("connectors.card.requested")]) expect(html).not.toContain(text);
+    expect(view({ signedOut: true, status: "authorizing" })).toContain(t("connectors.card.waiting"));
+    const connected = view({ slug: "gmail", label: "Gmail", signedOut: true, status: "connected" });
+    expect(connected).toContain(t("connectors.card.connected"));
+    for (const text of [t("connectors.card.continueTask"), t("connectors.card.paused"), t("connectors.card.continuing")]) expect(connected).not.toContain(text);
   });
 
   it("draws nothing once superseded", () => {

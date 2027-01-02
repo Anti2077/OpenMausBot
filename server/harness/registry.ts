@@ -1,7 +1,7 @@
 // Provider instance registry — port of upstream's ProviderInstanceRegistryLive behavior, minus Effect.
 import { findCliCandidates } from "../env-path.ts";
 import { installNpmEngine, npmAvailable, serverInstallFor, standaloneLookupPath } from "../engine-install.ts";
-import { installStandaloneEngine, isAppStandaloneCopy, type StandaloneInstalled } from "../engine-standalone.ts";
+import { installStandaloneEngine, isAppStandaloneCopy, standaloneInstallProgress, type StandaloneInstalled } from "../engine-standalone.ts";
 import { pinnedNpmVersion } from "../engine-versions.ts";
 import { holdUntilStartupRead } from "../first-engine-read.ts";
 import { withBotMemoryCap } from "../bot-memory-cap.ts";
@@ -291,11 +291,13 @@ export class ProviderRegistry {
    */
   private shareSnapshot(instance: ProviderInstance): void {
     const read = instance.snapshot.bind(instance);
-    let held: SharedRead | undefined;
+    let held: SharedRead | undefined, readFor = this.snapshotGeneration;
     instance.snapshot = () => {
       if (held && held.generation === this.snapshotGeneration
         && (held.settledAt === undefined || Date.now() - held.settledAt < SNAPSHOT_REUSE_MS)) return held.read;
-      const current: SharedRead = { generation: this.snapshotGeneration, read: this.probeSlot(instance.instanceId, () => withinDeadline(read)) };
+      const generation = this.snapshotGeneration, fresh = readFor !== generation;
+      readFor = generation;
+      const current: SharedRead = { generation, read: this.probeSlot(instance.instanceId, () => withinDeadline(() => read({ fresh }))) };
       held = current;
       current.read.then(() => { current.settledAt = Date.now(); }, () => { if (held === current) held = undefined; });
       return current.read;
@@ -508,6 +510,13 @@ export class ProviderRegistry {
     }
   }
 
+  /** Where the install of this engine's own build is; undefined for an engine without one. */
+  installProgress(instanceId: InstanceId): ReturnType<typeof standaloneInstallProgress> | undefined {
+    const entry = this.byId.get(instanceId);
+    const release = entry && this.driversByKind.get(entry.shadow?.driverKind ?? entry.live!.driverKind)?.install?.standalone;
+    return release && standaloneInstallProgress(release, this.enginesBaseDir);
+  }
+
   async startAuthentication(instanceId: InstanceId): Promise<ProviderAuthenticationStart | null> {
     const instance = this.get(instanceId);
     return instance?.startAuthentication ? instance.startAuthentication() : null;
@@ -674,6 +683,15 @@ export class ProviderRegistry {
     this.lastAuth.set(instanceId, { authenticated: true, read: ++this.readsBegun });
   }
 
+  async refreshAfterRenewal(instanceId: InstanceId): Promise<void> {
+    const instance = this.get(instanceId);
+    if (!instance) return;
+    instance.forgetAuthentication?.();
+    this.sawSignedIn(instanceId);
+    this.forgetSnapshots();
+    await this.read(instance);
+  }
+
   private saveStatus(): void {
     this.status?.save(this.instances().flatMap(({ instanceId, driverKind }) => {
       const snapshot = this.lastSnapshots.get(instanceId) ?? this.seeds.get(instanceId);
@@ -712,6 +730,7 @@ export class ProviderRegistry {
           };
         }
         const inst = entry.live;
+        if (inst.prepareModelList) await inst.prepareModelList();
         const cli = this.cliByInstance.get(inst.instanceId);
         const snapshot = withWslNotice(await statusOf(inst), cli);
         return {
@@ -734,6 +753,7 @@ export class ProviderRegistry {
             nativeImageInput: inst.adapter.capabilities.nativeImageInput === true,
             effortLevels: inst.adapter.capabilities.effortLevels,
             modelVariants: inst.adapter.capabilities.modelVariants === true,
+            guestTurns: inst.adapter.capabilities.guestTurns === "confined",
             queueing: inst.adapter.capabilities.queueing === true,
             steerImages: inst.adapter.capabilities.steerImages === true,
             localComputerMcp: inst.adapter.capabilities.localComputerMcp === true

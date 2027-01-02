@@ -1,12 +1,12 @@
 // Fan-in event bus — port of upstream's ProviderService fan-in + EventNdjsonLogger tee, minus Effect.
-import { appendFile } from "node:fs/promises";
+import { open } from "node:fs/promises";
 import { join } from "node:path";
 
 import { EVENTS_DIR } from "../config.ts";
-import { flushNativeLog } from "../drivers/native.ts";
+import { flushNativeLog, flushNativeLogs, nativeLogQuiet } from "../drivers/native.ts";
 import { redactSecrets } from "../redact.ts";
 import { batchSaves } from "../save-batch.ts";
-import { capThreadLog, currentThreadLogCap } from "../thread-log-rotation.ts";
+import { appendThreadLog, type ThreadLogAppend } from "../thread-log-rotation.ts";
 import { newId, type ProviderAdapter, type ProviderInstance, type RuntimeEvent, type RuntimeEventListener } from "../contracts.ts";
 import { LiveSteps } from "./live-steps.ts";
 import { ProgressGate } from "./progress-gate.ts";
@@ -20,9 +20,9 @@ const DROPPED_EVENT_MESSAGE =
 
 const DELTA_MERGE_MS = 50;
 
-/** Lines per drain batch, queued events and bytes before new ones are dropped, and threads appended at once. */
+/** Lines per drain batch, queued events and bytes before new deltas are dropped, and threads appended at once. */
 const EVENT_LOG_DEFAULTS = { batchLines: 64, queueEvents: 4096, queueBytes: 32 * 1024 * 1024, drainThreads: 8 };
-/** A cap on each setting, so a mistyped size cannot switch the queue's memory guard off altogether. */
+/** A cap on each setting, so a mistyped size cannot switch off delta shedding altogether. */
 const EVENT_LOG_MAX = { batchLines: 4_096, queueEvents: 1_000_000, queueBytes: 1024 * 1024 * 1024, drainThreads: 64 };
 
 export interface EventLogLimits {
@@ -51,15 +51,8 @@ export function eventLogLimits(env: Record<string, string | undefined> = process
   };
 }
 
-export type EventLogAppend = (
-  path: string,
-  data: string,
-  options?: { mode?: number },
-) => void | Promise<void>;
-
-const defaultAppend: EventLogAppend = (path, data, options) => appendFile(path, data, options);
-
 type QueuedLog = { event: RuntimeEvent; line: string; bytes: number };
+type DiskBarrier = { through: number; resolve: () => void; reject: (error: unknown) => void };
 
 type TextDelta = Extract<RuntimeEvent, { type: "content.delta" }>;
 
@@ -83,11 +76,15 @@ export class EventBus {
   private unsubscribes = new Map<string, () => void>();
   private pendingLogWarnings = new Map<string, RuntimeEvent>();
   private pendingText = new Map<string, { event: TextDelta; timer: ReturnType<typeof setTimeout> }>();
-  private readonly appendLog: EventLogAppend;
+  private readonly appendLog?: ThreadLogAppend;
   private readonly limits: EventLogLimits;
   private readonly dropped: EventLogDrops = { events: 0, bytes: 0 };
   private queued: QueuedLog[] = [];
   private queuedBytes = 0;
+  private enqueued = 0;
+  private readonly barriers: DiskBarrier[] = [];
+  private readonly unsynced = new Set<string>();
+  private appendFailure?: Error;
   private pumping = false;
   private kickScheduled = false;
   private readonly drainWaiters: Array<() => void> = [];
@@ -107,7 +104,7 @@ export class EventBus {
   private readonly textItems = new TextItems();
 
   /** `gate` sees each adapter event first; true means it took the event and publishes what it chooses. */
-  constructor(appendLog: EventLogAppend = defaultAppend, gate?: (event: RuntimeEvent) => boolean, limits: EventLogLimits = eventLogLimits()) {
+  constructor(appendLog?: ThreadLogAppend, gate?: (event: RuntimeEvent) => boolean, limits: EventLogLimits = eventLogLimits()) {
     this.appendLog = appendLog;
     this.gate = gate;
     // A batch or worker count below one would leave drain() unable to empty the queue.
@@ -119,7 +116,7 @@ export class EventBus {
     };
   }
 
-  /** Events the queue's bounds refused since this bus started, and their size. Never counted as disk failures. */
+  /** Deltas the queue's bounds refused since this bus started, and their size. Never counted as disk failures. */
   dropStats(): EventLogDrops {
     return { ...this.dropped };
   }
@@ -172,11 +169,31 @@ export class EventBus {
     this.steps.announce(event);
   }
 
-  flush(): Promise<void> {
+  private flushText() {
     for (const threadId of Array.from(this.pendingText.keys())) this.flushThread(threadId);
-    return this.flushDisk();
   }
 
+  /** Sync the retained canonical logs through this call, including merged text. Report append failures since
+   * the last barrier even if a subsequent write recovered, and reject while any log still cannot be written.
+   * A custom log appender owns the durability of its writes. */
+  flushDisk(): Promise<void> {
+    this.flushText();
+    return new Promise((resolve, reject) => {
+      this.barriers.push({ through: this.enqueued, resolve, reject });
+      this.kick();
+    });
+  }
+
+  flush(): Promise<void> {
+    this.flushText();
+    if (!this.pumping && !this.kickScheduled && !this.queued.length) return Promise.resolve();
+    return new Promise((resolve) => {
+      this.drainWaiters.push(resolve);
+      this.kick();
+    });
+  }
+
+  /** Whether the event logs, with the native logs beside them, were all written within `ms`. */
   async flushWithin(ms: number): Promise<boolean> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<false>((resolve) => {
@@ -184,7 +201,7 @@ export class EventBus {
       timer = setTimeout(() => resolve(false), ms);
     });
     try {
-      return await Promise.race([this.flush().then(() => this.pendingLogWarnings.size === 0), timeout]);
+      return await Promise.race([Promise.all([this.flush(), flushNativeLogs()]).then(() => this.pendingLogWarnings.size === 0), timeout]);
     } finally {
       clearTimeout(timer);
     }
@@ -204,8 +221,7 @@ export class EventBus {
     this.enqueue(event);
     this.deliver(event);
     if (!isTerminalEvent(event)) return;
-    flushNativeLog(event.threadId);
-    void this.flushDisk();
+    void flushNativeLog(event.threadId);
   }
 
   private enqueue(event: RuntimeEvent) {
@@ -214,7 +230,7 @@ export class EventBus {
     const bytes = Buffer.byteLength(line);
     const overCount = this.queued.length >= this.limits.queueEvents;
     const overBytes = this.queued.length > 0 && this.queuedBytes + bytes > this.limits.queueBytes;
-    if ((overCount || overBytes) && !isTerminalEvent(event)) {
+    if ((overCount || overBytes) && event.type === "content.delta") {
       this.dropped.events += 1;
       this.dropped.bytes += bytes;
       if (!this.queuedLogWarnings.has(event.threadId)) {
@@ -227,11 +243,12 @@ export class EventBus {
       }
       return;
     }
-    this.queuedLogWarnings.delete(event.threadId);
+    if (!overCount && !overBytes) this.queuedLogWarnings.delete(event.threadId);
     this.push(event, line, bytes);
   }
 
   private push(event: RuntimeEvent, line = JSON.stringify(redactSecrets(event)), bytes = Buffer.byteLength(line)) {
+    this.enqueued += 1;
     this.queued.push({ event, line, bytes });
     this.queuedBytes += bytes;
     this.kick();
@@ -242,7 +259,7 @@ export class EventBus {
     this.kickScheduled = true;
     queueMicrotask(() => {
       this.kickScheduled = false;
-      if (this.queued.length === 0 || this.pumping) {
+      if (this.queued.length === 0 && !this.barriers.length) {
         this.settleDrain();
         return;
       }
@@ -251,23 +268,44 @@ export class EventBus {
         console.error("bus: canonical event log drain failed", error);
       }).finally(() => {
         this.pumping = false;
-        if (this.queued.length > 0) this.kick();
+        if (this.queued.length || this.barriers.length) this.kick();
         else this.settleDrain();
       });
     });
   }
 
-  /** Nothing of this conversation waits for its log, and no append is under way. */
+  /** Nothing of this conversation waits for its event log or its native log, and no append is under way. */
   logQuiet(threadId: string): boolean {
-    return !this.pumping && !this.kickScheduled && !this.queued.some((item) => item.event.threadId === threadId);
+    return !this.pumping && !this.kickScheduled && !this.queued.some((item) => item.event.threadId === threadId) && nativeLogQuiet(threadId);
   }
 
-  private flushDisk(): Promise<void> {
-    if (this.queued.length === 0 && !this.pumping && !this.kickScheduled) return Promise.resolve();
-    return new Promise((resolve) => {
-      this.drainWaiters.push(resolve);
-      this.kick();
-    });
+  private async syncLogs(through: number): Promise<void> {
+    let failure: unknown = this.appendFailure ?? (this.pendingLogWarnings.size ? new Error(INCOMPLETE_LOG_MESSAGE) : undefined);
+    this.appendFailure = undefined;
+    try {
+      for (const file of this.unsynced) {
+        // Retention can delete a conversation between the append and the barrier. Never recreate its log.
+        const handle = await open(file, "r+").catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+        });
+        if (handle) {
+          try { await handle.sync(); } finally { await handle.close(); }
+        }
+      }
+      // A new log or a rotation also changes its directory entry. Windows has no directory fsync.
+      if (this.unsynced.size && process.platform !== "win32") {
+        const directory = await open(EVENTS_DIR, "r");
+        try { await directory.sync(); } finally { await directory.close(); }
+      }
+      this.unsynced.clear();
+    } catch (error) {
+      failure = error;
+    }
+    while (this.barriers[0]?.through === through) {
+      const barrier = this.barriers.shift()!;
+      if (failure) barrier.reject(failure);
+      else barrier.resolve();
+    }
   }
 
   private settleDrain() {
@@ -277,8 +315,14 @@ export class EventBus {
   }
 
   private async drain(): Promise<void> {
-    while (this.queued.length > 0) {
-      const batch = this.queued.splice(0, this.limits.batchLines);
+    while (this.queued.length || this.barriers.length) {
+      const written = this.enqueued - this.queued.length;
+      const through = this.barriers[0]?.through ?? Infinity;
+      if (written === through) {
+        await this.syncLogs(through);
+        continue;
+      }
+      const batch = this.queued.splice(0, Math.min(this.limits.batchLines, through - written));
       let bytes = 0;
       for (const item of batch) bytes += item.bytes;
       this.queuedBytes -= bytes;
@@ -306,9 +350,9 @@ export class EventBus {
     if (warning) lines.unshift(JSON.stringify(redactSecrets(warning)));
     const file = join(EVENTS_DIR, `${threadId}.ndjson`);
     try {
-      await this.appendLog(file, lines.join("\n") + "\n", { mode: 0o600 });
+      await appendThreadLog(file, lines.join("\n") + "\n", this.appendLog);
+      if (!this.appendLog) this.unsynced.add(file);
       if (warning) this.pendingLogWarnings.delete(threadId);
-      capThreadLog(file, currentThreadLogCap());
     } catch (error) {
       this.noteDiskFailure(events[0], error);
     } finally {
@@ -332,6 +376,7 @@ export class EventBus {
 
   /** Never through publish(): that would retry the same failed write and recurse. */
   private noteDiskFailure(event: RuntimeEvent, error: unknown) {
+    this.appendFailure ??= error instanceof Error ? error : new Error(String(error));
     if (this.pendingLogWarnings.has(event.threadId)) return;
     const warning = this.logWarning(event, INCOMPLETE_LOG_MESSAGE);
     this.pendingLogWarnings.set(event.threadId, warning);

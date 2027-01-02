@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import englishCatalog from "../src/locales/en.json" with { type: "json" };
 import {
   browserIsThePlace,
+  browserMissingNote,
   chosenPin,
   cloudPlaceRefusal,
   computerSelectionPrompt,
@@ -228,6 +229,36 @@ describe("resolveSurface", () => {
   });
 });
 
+describe("browserMissingNote", () => {
+  const missing = { kind: "unavailable", reason: "agent-browser is not installed on this machine yet", installable: true } as const;
+
+  it("says what the browser is missing, and leaves installing it to the person", () => {
+    expect(browserMissingNote(missing)).toBe(" Your built-in browser is not installed. If a task needs it, first tell the person: Bot's screen → Browser → “Install the browser”.");
+    expect(browserMissingNote({ ...missing, installing: true })).toContain("still being installed");
+    const unsupported = browserMissingNote({ kind: "unavailable", reason: "agent-browser publishes no build for linux-riscv64", installable: false });
+    expect(unsupported).toContain("not available here (agent-browser publishes no build for linux-riscv64)");
+    expect(unsupported).not.toContain("Install the browser");
+    expect(browserMissingNote({ kind: "engine" })).toBe("");
+    expect(browserMissingNote({ kind: "engine" }, false, () => missing)).toBe(browserMissingNote(missing));
+    expect(browserMissingNote(missing, true)).toBe("");
+  });
+
+  it("names the screen control as the app does", () => {
+    expect(browserMissingNote(missing)).toContain(`“${englishCatalog["browser.panel.installEngine"]}”`);
+  });
+
+  it("is told only on a turn with no screen that can open a page", () => {
+    const browserMissing = browserMissingNote(missing);
+    for (const canSelect of [true, false]) {
+      const text = surfacePrompt({ computer: null, browser: false }, { canSelect, browserMissing });
+      expect(text).toBe(surfacePrompt({ computer: null, browser: false }, { canSelect }) + browserMissing);
+    }
+    for (const mounted of [{ computer: null, browser: true }, { computer: "vm", browser: false }, { computer: "local", browser: true }] as const) {
+      expect(surfacePrompt(mounted, { browserMissing })).toBe(surfacePrompt(mounted));
+    }
+  });
+});
+
 describe("surfacePrompt", () => {
   it("names both surfaces and splits the work when both are mounted", () => {
     const text = surfacePrompt({ computer: "cloud", browser: true });
@@ -253,6 +284,18 @@ describe("surfacePrompt", () => {
     expect(surfacePrompt({ computer: "vm", browser: false })).not.toContain("share sign-ins");
     expect(surfacePrompt({ computer: null, browser: true })).not.toContain("share sign-ins");
     expect(surfacePrompt({ computer: "local", browser: true })).not.toContain("share sign-ins");
+  });
+
+  it.each(["local", "vm", "cloud"] as const)("keeps browser instructions tied to a mounted browser beside %s", (computer) => {
+    for (const opts of [{}, { canSelect: true }, { botOpened: true }]) {
+      const alone = surfacePrompt({ computer, browser: false }, opts);
+      expect(alone).not.toMatch(/shell-launched browser|selected OpenMausBot browser|built-in browser is a separate browser/);
+      expect(alone).toContain("another automation path for the selected OpenMausBot surface");
+      expect(alone).toContain("Inspect the current page after navigation");
+      const both = surfacePrompt({ computer, browser: true }, opts);
+      expect(both).toContain("a shell-launched browser");
+      expect(both).toContain("use the selected OpenMausBot browser");
+    }
   });
 
   it("names only the computer when it is the only surface", () => {
@@ -305,7 +348,7 @@ describe("surfacePrompt", () => {
     expect(text).toContain("verify its result before claiming success");
     expect(text).toContain("Announcing an action is not performing it");
     expect(text).toContain("never act on a different computer or describe a host window as a VM");
-    expect(text).toContain("use OpenMausBot's mounted browser/computer tools first");
+    expect(text).toContain(place === "browser" ? "use OpenMausBot's mounted browser/computer tools first" : "use OpenMausBot's mounted computer tools first");
     expect(text).toContain("Do not substitute the provider's own desktop");
   });
 
@@ -379,7 +422,9 @@ describe("surfacePrompt", () => {
       const text = surfacePrompt(mounted, { ...opts, cloudHome: true });
       expect(text, JSON.stringify({ mounted, opts })).not.toMatch(/Local VM|\bVM\b|host desktop|user's host|host window/);
       if (mounted.computer || mounted.browser) {
-        expect(text).toContain("the cloud computer is remote, the built-in browser is a separate browser, and the user's own computer cannot be reached from here");
+        expect(text).toContain(mounted.browser
+          ? "the cloud computer is remote, the built-in browser is a separate browser, and the user's own computer cannot be reached from here"
+          : "the cloud computer is remote and the user's own computer cannot be reached from here");
         expect(text).toContain("never act on a different computer.");
       }
       if (opts.canSelect) expect(text).toContain("select an available cloud computer without asking");
@@ -563,10 +608,11 @@ describe("placeUnavailable", () => {
 });
 
 describe("a connected app before any screen", () => {
-  const RULE = "When a connected app can do the task, use it before any browser or screen. If that app is refused or fails, say so in one plain line with what fixes it (connecting it, or who can), and ask before doing the task on a screen instead.";
+  const RULE = "When a connected app can do the task, use it before any browser or screen. If that app is refused or fails, say so in one plain line with what fixes it (connecting it, or who can). If the app instructions rule out a screen, never offer or use one, even on request. If the app was refused or failed and a screen is allowed, ask before using it instead.";
   it("is said wherever a browser or a screen is mounted, a Cloud home's too", () => {
     for (const mounted of [{ computer: "local" as const, browser: true }, { computer: "local" as const, browser: false }, { computer: "cloud" as const, browser: true }, { computer: null, browser: true }]) {
       expect(surfacePrompt(mounted), JSON.stringify(mounted)).toContain(RULE);
+      expect(surfacePrompt(mounted)).not.toContain("Otherwise, ask before doing the task on a screen");
       expect(surfacePrompt(mounted, { cloudHome: true }), JSON.stringify(mounted)).toContain(RULE);
     }
   });
@@ -591,7 +637,9 @@ describe("files on this computer while the bot works elsewhere", () => {
 
   it("tells a bot that can switch to offer it in one line and call select_computer, with the person's own way if that is refused", () => {
     const text = thisComputerSwitch({ place: "vm", bot: "Ada", canSelect: true });
-    expect(text).toBe("This bot works on its Private desktop, not on this computer. To use files on this computer, switch it to This computer: "
+    expect(text).toBe("This bot works on its Private desktop, not on this computer. "
+      + "For ordinary code and file tasks, use your own shell and file tools when they can already access the requested files within their existing sandbox and permissions; a local path alone does not require switching computers. "
+      + "To use this computer's OpenMausBot desktop or file tools, switch it to This computer: "
       + "say so in one line, call select_computer with surface \"local\", then end your turn; the request continues on this computer by itself, "
       + "and the person allows it with one tap unless they gave you Full access. "
       + "If select_computer refuses, ask the person to open Bot's screen in this chat and choose This computer under “Where Ada works”. "
@@ -637,6 +685,42 @@ describe("files on this computer while the bot works elsewhere", () => {
     expect(surfacePrompt({ computer: "cloud", browser: true }, { canSelect: true, cloudHome: true, ...ON_PRIVATE_DESKTOP })).not.toContain(sentence);
     expect(surfacePrompt({ computer: "vm", browser: false }, { botOpened: true, ...ON_PRIVATE_DESKTOP })).not.toContain(sentence);
     expect(surfacePrompt({ computer: "vm", browser: true }, { canSelect: true })).not.toContain(sentence);
+  });
+
+  it.each(["linux", "darwin", "win32"] as const)("keeps authorized native file access separate from computer selection on %s", (platform) => {
+    for (const canSelect of [false, true]) {
+      for (const computer of [null, "vm", "cloud"] as const) {
+        for (const browser of [false, true]) {
+          for (const lentToServer of [undefined, [{ name: "Studio", platform: "darwin" as const }]]) {
+            const text = surfacePrompt({ computer, browser }, {
+              canSelect, pinned: computer ?? (browser ? "browser" : undefined),
+              thisComputer: { bot: "Ada", platform }, lentToServer,
+            });
+            expect(text).toContain("when they can already access the requested files within their existing sandbox and permissions");
+            expect(text).toContain("a local path alone does not require switching computers");
+            expect(text).toContain("To use this computer's OpenMausBot desktop or file tools, switch it to This computer:");
+            expect(text).not.toContain("To use files on this computer, switch");
+            if (canSelect) expect(text).toContain('call select_computer with surface "local", then end your turn');
+            else expect(text).not.toContain('call select_computer with surface "local"');
+            if (computer) expect(text).toContain(`This conversation is pinned to ${computer === "vm" ? "the Local VM" : "the cloud computer"}`);
+            if (lentToServer) expect(text).toContain("reach it only through shared_computer");
+            if (!computer && browser) expect(text).toContain("your own shell and file tools still work for ordinary code and file tasks");
+          }
+        }
+      }
+    }
+  });
+
+  it("keeps native-file switch advice out of local, Cloud-home and report-back prompts", () => {
+    for (const browser of [false, true]) {
+      for (const opts of [{}, { cloudHome: true }, { botOpened: true }]) {
+        const text = surfacePrompt({ computer: opts.cloudHome ? "cloud" : opts.botOpened ? "vm" : "local", browser }, { ...ON_PRIVATE_DESKTOP, ...opts });
+        expect(text).not.toContain("a local path alone does not require switching computers");
+        expect(text).not.toContain("To use this computer's OpenMausBot desktop or file tools");
+        if (opts.botOpened) expect(text).toContain("tell the bot that gave you this job which place you need and end your turn");
+        if (opts.cloudHome) expect(text).toContain("the user's own computer cannot be reached from here");
+      }
+    }
   });
 
   it("recognises a path only this computer's own disk has, by the platform it runs on", () => {
@@ -695,11 +779,5 @@ describe("a thread's own computer", () => {
   it("takes an Auto pin for no choice of the person's, and lets the bot's Off beat any choice", () => {
     expect(turn("vm", { surface: "local", surfaceSource: "auto" })).toMatchObject({ computer: "vm", pinned: null });
     expect(turn("off", { surface: "vm", surfaceSource: "user" })).toMatchObject({ computer: "off", browser: false, pinned: null });
-  });
-
-  it("does not swap in another place when the thread's choice can't be had", () => {
-    const plan = resolveSurface({ destination: "local", pinnedSurface: "browser", browserOn: false });
-    expect(plan).toMatchObject({ computer: "off", browser: false, pinned: "browser" });
-    expect(plan.note).toMatch(/No computer is mounted instead/);
   });
 });

@@ -1,3 +1,6 @@
+import { acpLimitFacts } from "../drivers/acp/failure-words.ts";
+import { classifyOpenCodeError, openCodeLimitFacts } from "../drivers/acp/opencode-go.ts";
+import { LIMIT_WORDS } from "../drivers/acp/quiet-status.ts";
 import { chosenBackups } from "../automatic-recovery.ts";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,7 +13,7 @@ import type { InstanceConfigMap } from "../contracts.ts";
 import { LimitFailovers } from "../limit-failover.ts";
 import { LimitResetClock, UNNAMED_LIMIT_MS } from "../limit-resets.ts";
 import { parseCodexUsage, parseOpenCodeUsage } from "../plan-usage.ts";
-import { MODEL_HOLD_MS, SIGNED_OUT_RECHECK_MS, SIGNED_OUT_REPEAT_MS, createLimitTakeover, signedOutStop, type LimitTakeoverDeps, type TakeoverEngine } from "./limit-takeover.ts";
+import { MODEL_HOLD_MS, SIGNED_OUT_RECHECK_MS, SIGNED_OUT_REPEAT_MS, createLimitTakeover, quotaBot, signedOutStop, type LimitTakeoverDeps, type TakeoverEngine } from "./limit-takeover.ts";
 
 const NOW = Date.parse("2026-10-27T10:00:00Z");
 const HOUR = 3_600_000;
@@ -63,6 +66,88 @@ function takeover(overrides: Partial<LimitTakeoverDeps> = {}, dir = freshDir()) 
   });
   return { instance, told, record, now };
 }
+
+it("keeps every refused subscription out of a room resend after the primary hold expires", () => {
+  const other = engine("claude-2", "claudeAgent", ["claude-opus-5-5"]);
+  const { instance } = takeover({ engines: () => [CODEX, CLAUDE, other, GO] });
+  const primary = on("codex", "gpt-6"), first = on("claude", "claude-opus-5-5");
+  const second = on("claude-2", "claude-opus-5-5"), last = on("opencode", "go-default");
+  const chosen = [first, second, last];
+  const start = { selection: primary, scope: "engine" as const };
+  expect(instance.takeoverAtStart(KAI, primary, chosen, [start, { selection: first, scope: "engine" }])?.to).toEqual(last);
+  expect(instance.takeoverAtStart(KAI, primary, chosen, [start, { selection: first, scope: "signed-out" }])?.to).toEqual(second);
+  expect(instance.takeoverAtStart(KAI, primary, [first, second], [start, { selection: first, scope: "engine" }])).toBeNull();
+});
+
+describe("routine backup history", () => {
+  const primary = on("codex", "gpt-6"), first = on("claude", "claude-opus-5-5");
+  const current = on("opencode", "go-default"), second = on("claude-2", "claude-opus-5-5");
+  const last = on("opencode", "go-next");
+  const options = { ownSubscription: false, startupRecovery: false };
+  function setup(chosen: ModelSelection[]) {
+    const other = engine("claude-2", "claudeAgent", ["claude-opus-5-5"]);
+    const go = engine("opencode", "opencode", ["go-default", "go-next"]);
+    const { instance } = takeover({ engines: () => [CODEX, CLAUDE, other, go], chosen: () => chosen });
+    instance.holdModel(current, "model");
+    return instance;
+  }
+
+  it("skips an expired model hold both when queueing and dispatching the next backup", () => {
+    const chosen = [first, current, last], instance = setup(chosen);
+    const history = [{ selection: primary, scope: "engine" }, { selection: first, scope: "model" }] as const;
+    const next = instance.routineBackupTarget({ ...KAI, modelSelection: current }, "model", options, history);
+    expect(next).toMatchObject({ failed: current, scope: "model", target: last });
+    const dispatch = [...history, { selection: current, scope: "model" } as const];
+    expect(instance.refusalFor(first, dispatch)).toEqual({ scope: "model" });
+    expect(instance.afterRefusals(chosen, dispatch)).toEqual([last]);
+  });
+
+  it.each(["engine", "signed-out"] as const)("retains a prior %s refusal across an unrelated engine", (scope) => {
+    const chosen = [first, current, second, last], instance = setup(chosen);
+    const history = [{ selection: primary, scope: "engine" }, { selection: first, scope }] as const;
+    const expected = scope === "engine" ? last : second;
+    expect(instance.routineBackupTarget({ ...KAI, modelSelection: current }, "model", options, history))
+      .toMatchObject({ target: expected });
+    const dispatch = [...history, { selection: current, scope: "model" } as const];
+    expect(instance.afterRefusals(chosen, dispatch)[0]).toEqual(expected);
+    expect(instance.refusalFor(second, dispatch) !== null).toBe(scope === "engine");
+  });
+
+  it("keeps unrelated backups eligible when a previously refused provider is removed from config", () => {
+    const other = engine("claude-2", "claudeAgent", ["claude-opus-5-5"]);
+    const go = engine("opencode", "opencode", ["go-default", "go-next"]);
+    let configured = [CLAUDE, other, CODEX, go];
+    const { instance } = takeover({ engines: () => configured, chosen: () => [second, primary, last] });
+    const signedOutRefusal = instance.routineBackupTarget({ ...KAI, modelSelection: first }, "signed-out", options);
+    expect(signedOutRefusal).toMatchObject({ failed: first, scope: "signed-out", driverKind: "claudeAgent", target: second });
+    // Remove the signed-out provider while the retry is queued; unrelated backups stay eligible.
+    configured = [other, CODEX, go];
+    expect(instance.afterRefusals([second, primary, last], [{ selection: first, scope: "signed-out", driverKind: "claudeAgent" }]))
+      .toEqual([second, primary, last]);
+    // For a removed limited subscription provider, unrelated engines stay eligible while another subscription on the same driver stays blocked.
+    expect(instance.afterRefusals([second, primary, last], [{ selection: first, scope: "engine", driverKind: "claudeAgent" }]))
+      .toEqual([primary, last]);
+  });
+
+  it("keeps sibling models of a refused allowance excluded even after the model hold expires", () => {
+    const agy = engine("antigravity", "antigravityAgent", ["claude-sonnet-5-5", "claude-opus-5-5", "gemini-4-argon"]);
+    const sonnet = on("antigravity", "claude-sonnet-5-5"), opus = on("antigravity", "claude-opus-5-5"), gemini = on("antigravity", "gemini-4-argon");
+    let clock = NOW;
+    const { instance } = takeover({ engines: () => [agy, CODEX], chosen: () => [opus, gemini, primary], now: () => clock });
+    instance.noteRuntimeEvent(KAI.id, sonnet, {
+      eventId: "e1", provider: "antigravityAgent", providerInstanceId: "antigravity", threadId: "t1", turnId: "turn1",
+      createdAt: new Date(clock).toISOString(), type: "runtime.error", message: "Claude & GPT limit reached",
+      limit: "model", limitModels: ["claude-sonnet-5-5", "claude-opus-5-5"], limitResetsAt: clock + 60_000,
+    });
+    const next = instance.routineBackupTarget({ ...KAI, modelSelection: sonnet }, "model", options);
+    expect(next).toMatchObject({ failed: sonnet, scope: "model", target: gemini, models: ["claude-sonnet-5-5", "claude-opus-5-5"] });
+    // Let the model hold expire while the retry is queued; the sibling model must still be skipped in favor of later backups.
+    clock += 120_000;
+    const history = [{ selection: sonnet, scope: "model" as const, driverKind: "antigravityAgent", models: next && typeof next === "object" ? next.models : undefined }];
+    expect(instance.refusalFor(opus, history)).toEqual({ scope: "model" });
+    expect(instance.afterRefusals([opus, gemini, primary], history)).toEqual([gemini, primary]);
+  });
+});
 
 const REASONING = { ...TOOLS, effortLevels: ["low", "medium", "high"], modelVariants: true } as TakeoverEngine["capabilities"];
 const REASONING_ENGINES = () => [CLAUDE, CODEX, GO].map((one) => ({ ...one, capabilities: REASONING }));
@@ -268,6 +353,32 @@ describe("a model's own limit", () => {
     type: "runtime.error", message: "limit", limit, ...(limitResetsAt ? { limitResetsAt } : {}),
   }) as RuntimeEvent;
 
+  it("checks a routed image model's hold without changing the thread's primary model", () => {
+    const image = on("claude", "claude-sonnet-5");
+    const bot = { ...KAI, modelSelection: on("codex", "gpt-6"), approvalMode: "ask" as const };
+    const { instance } = takeover({ chosen: () => [bot.modelSelection] });
+    const options = { ownSubscription: false, startupRecovery: false };
+    instance.noteRuntimeEvent(bot.id, image, error("model", NOW + HOUR));
+    const routed = quotaBot(bot, image);
+    expect(instance.routineBackup(routed, "model", options)).toBe(true);
+    expect(instance.routineBackup(routed, "model", { ...options, ownSubscription: true })).toBe(false);
+    expect(routed.approvalMode).toBe(bot.approvalMode);
+    expect(bot.modelSelection.instanceId).toBe("codex");
+    expect(instance.routineBackup(quotaBot(bot, undefined), "model", options)).toBe(false);
+  });
+
+  it("offers a routine quota retry only when its thread can start on a backup", () => {
+    const modelSelection = on("claude", "claude-sonnet-5");
+    const bot = { ...KAI, modelSelection };
+    const { instance } = takeover({ chosen: () => [on("codex", "gpt-6")] });
+    expect(instance.routineBackup(bot, "signed-out", { ownSubscription: false, startupRecovery: false })).toBe(true);
+    expect(instance.routineBackup(bot, "model", { ownSubscription: false, startupRecovery: false })).toBe(false);
+    instance.noteRuntimeEvent(bot.id, modelSelection, error("model", NOW + HOUR));
+    expect(instance.routineBackup(bot, "model", { ownSubscription: false, startupRecovery: false })).toBe(true);
+    expect(instance.routineBackup(bot, "model", { ownSubscription: true, startupRecovery: true })).toBe(false);
+    expect(instance.routineBackup({ ...bot, modelSelection: on("codex", "gpt-6") }, "model", { ownSubscription: false, startupRecovery: false })).toBe(false);
+  });
+
   it("starts a no-backup bot's turn on its own model while that model is held, and a bot with a backup on the same AI's default", () => {
     const opus = on("claude", "claude-sonnet-5");
     const none = takeover();
@@ -296,6 +407,169 @@ describe("a model's own limit", () => {
     expect(instance.modelHeld(on("claude", "claude-opus-5-5"))).toBeNull();
     now.at = NOW + UNNAMED_LIMIT_MS + 1;
     expect(instance.modelHeld(on("claude", "claude-sonnet-5"))).toBeNull();
+  });
+
+  it("keeps the model held when the turn that ends on it was stopped, and frees it when one works", () => {
+    const { instance } = takeover();
+    const model = on("claude", "claude-opus-5-5");
+    const completed = (stopReason?: string) => ({ eventId: "e2", provider: "claudeAgent", createdAt: new Date(NOW).toISOString(), threadId: "t1",
+      type: "turn.completed", ok: true, ...(stopReason ? { stopReason } : {}) }) as RuntimeEvent;
+    instance.noteRuntimeEvent("kai", model, error("model", NOW + 2 * HOUR));
+    instance.noteRuntimeEvent("kai", model, completed("cancelled"));
+    expect(instance.modelHeld(model), "a stopped turn says nothing about the limit").not.toBeNull();
+    instance.noteRuntimeEvent("kai", model, completed("end_turn"));
+    expect(instance.modelHeld(model)).toBeNull();
+  });
+
+  it("keeps a reset it named when a later refusal names none", () => {
+    const { instance } = takeover();
+    const model = on("claude", "claude-opus-5-5");
+    instance.noteRuntimeEvent("kai", model, error("model", NOW + 2 * HOUR));
+    instance.noteRuntimeEvent("kai", model, error("model"));
+    expect(instance.modelHeld(model)).toEqual({ until: NOW + 2 * HOUR, resetsAt: NOW + 2 * HOUR, scope: "model" });
+  });
+
+  it("holds a model again from a later refusal that names no reset, inside the reset it kept", () => {
+    const { instance, now } = takeover();
+    const model = on("claude", "claude-opus-5-5");
+    instance.noteRuntimeEvent("kai", model, error("model", NOW + 24 * HOUR));
+    expect(instance.modelHeld(model)).toEqual({ until: NOW + MODEL_HOLD_MS, resetsAt: NOW + 24 * HOUR, scope: "model" });
+    now.at = NOW + MODEL_HOLD_MS - 60_000;
+    instance.noteRuntimeEvent("kai", model, error("model"));
+    expect(instance.modelHeld(model), "an hour more from the later refusal, and the named reset kept")
+      .toEqual({ until: NOW + MODEL_HOLD_MS + UNNAMED_LIMIT_MS - 60_000, resetsAt: NOW + 24 * HOUR, scope: "model" });
+  });
+
+  it("frees every id one refusal held once a turn on any of them works", () => {
+    const { instance } = takeover();
+    const agentDefault = on("codex", "agent-default");
+    const resolved = on("codex", "gpt-6");
+    instance.holdModel(on("claude", "claude-sonnet-5"), "credits");
+    instance.noteRuntimeEvent("kai", agentDefault,
+      { ...error("model", NOW + 2 * HOUR), limitModels: ["gpt-6", "agent-default"] } as RuntimeEvent);
+    expect(instance.modelHeld(agentDefault)).toEqual({ until: NOW + 2 * HOUR, resetsAt: NOW + 2 * HOUR, scope: "model" });
+    instance.worked("kai", resolved);
+    expect(instance.modelHeld(agentDefault), "the default runs the model that worked").toBeNull();
+    expect(instance.modelHeld(on("claude", "claude-sonnet-5")), "another AI's own hold is untouched").not.toBeNull();
+  });
+
+  it("frees only the ids one refusal held, not another model's own hold that names the same reset", () => {
+    const { instance } = takeover();
+    const opus = on("claude", "claude-opus-5-5");
+    const sonnet = on("claude", "claude-sonnet-5");
+    instance.noteRuntimeEvent("kai", opus, error("model", NOW + 2 * HOUR));
+    instance.noteRuntimeEvent("kai", sonnet, error("model", NOW + 2 * HOUR));
+    expect(instance.modelHeld(sonnet)).toEqual({ until: NOW + 2 * HOUR, resetsAt: NOW + 2 * HOUR, scope: "model" });
+    instance.worked("kai", opus);
+    expect(instance.modelHeld(opus)).toBeNull();
+    expect(instance.modelHeld(sonnet), "its own refusal still holds it").not.toBeNull();
+  });
+
+  it("frees one refusal's ids together though a later refusal moved one of their deadlines", () => {
+    const { instance, now } = takeover();
+    const agentDefault = on("codex", "agent-default");
+    const resolved = on("codex", "gpt-6");
+    instance.noteRuntimeEvent("kai", agentDefault,
+      { ...error("model"), limitModels: ["gpt-6", "agent-default"] } as RuntimeEvent);
+    now.at = NOW + 30 * 60_000;
+    instance.noteRuntimeEvent("kai", resolved, error("model", NOW + 3 * HOUR));
+    expect(instance.modelHeld(resolved)).toEqual({ until: NOW + 3 * HOUR, resetsAt: NOW + 3 * HOUR, scope: "model" });
+    expect(instance.modelHeld(agentDefault), "the earlier refusal's deadline").toEqual({ until: NOW + UNNAMED_LIMIT_MS, scope: "model" });
+    instance.worked("kai", resolved);
+    expect(instance.modelHeld(agentDefault), "the default runs the model that worked").toBeNull();
+  });
+
+  it("frees a model still held once a turn on the id whose own hour ran out works", () => {
+    const { instance, now } = takeover();
+    const agentDefault = on("codex", "agent-default");
+    const resolved = on("codex", "gpt-6");
+    instance.noteRuntimeEvent("kai", agentDefault,
+      { ...error("model"), limitModels: ["gpt-6", "agent-default"] } as RuntimeEvent);
+    now.at = NOW + 30 * 60_000;
+    instance.noteRuntimeEvent("kai", resolved, error("model", NOW + 3 * HOUR));
+    now.at = NOW + UNNAMED_LIMIT_MS + 60_000;
+    expect(instance.modelHeld(agentDefault), "the default's own hour ran out").toBeNull();
+    instance.worked("kai", agentDefault);
+    expect(instance.modelHeld(resolved), "the default runs the model that worked").toBeNull();
+  });
+
+  it("keeps a refusal's ids together through a restart, so a turn on one that ran out frees the other", () => {
+    const dir = freshDir();
+    const at = { now: NOW };
+    const agentDefault = on("codex", "agent-default");
+    const resolved = on("codex", "gpt-6");
+    const before = takeover({ now: () => at.now }, dir);
+    before.instance.noteRuntimeEvent("kai", agentDefault,
+      { ...error("model"), limitModels: ["gpt-6", "agent-default"] } as RuntimeEvent);
+    at.now = NOW + 30 * 60_000;
+    before.instance.noteRuntimeEvent("kai", resolved, error("model", NOW + 3 * HOUR));
+    at.now = NOW + UNNAMED_LIMIT_MS + 60_000;
+    const { instance } = takeover({ now: () => at.now }, dir);
+    expect(instance.modelHeld(agentDefault), "the default's own hour ran out").toBeNull();
+    instance.worked("kai", agentDefault);
+    expect(instance.modelHeld(resolved), "the default runs the model that worked").toBeNull();
+  });
+
+  it("sends a conversation moved off a model back at its next turn once a turn on that model works", () => {
+    const backup = on("claude", "claude-opus-5-5");
+    const model = on("codex", "gpt-6");
+    let failovers: LimitFailovers | null = null;
+    const { instance, now } = takeover({ released: (engine, model, until) => { failovers?.recoverHold(engine, until, model); } });
+    failovers = new LimitFailovers({
+      file: join(freshDir(), "limit-failovers.json"), now: () => now.at, blockedUntil: () => null,
+      threadModel: () => backup, switchBack: () => true, note: () => {}, engineName: (id) => NAMES[id] ?? id,
+    });
+    failovers.record({ botId: "kai", threadId: "t1", from: model, to: backup, resetsAt: null, at: now.at });
+    instance.noteRuntimeEvent("kai", model, error("model"));
+    now.at = NOW + 10 * 60_000;
+    expect(failovers.restore("kai", "t1"), "waiting out the hour the refusal named none for").toBe(false);
+    instance.noteRuntimeEvent("kai", model, { eventId: "e2", provider: "codex", createdAt: new Date(now.at).toISOString(), threadId: "t1", type: "turn.completed", ok: true } as RuntimeEvent);
+    expect(failovers.restore("kai", "t1"), "the model worked, so it goes back now").toBe(true);
+  });
+
+  it("sends a conversation back when a turn on its model works, though it moved off that model after the refusal", () => {
+    const backup = on("claude", "claude-opus-5-5");
+    const model = on("codex", "gpt-6");
+    let failovers: LimitFailovers | null = null;
+    const { instance, now } = takeover({ released: (engine, freed, until) => { failovers?.recoverHold(engine, until, freed); } });
+    failovers = new LimitFailovers({
+      file: join(freshDir(), "limit-failovers.json"), now: () => now.at, blockedUntil: () => null,
+      threadModel: () => backup, switchBack: () => true, note: () => {}, engineName: (id) => NAMES[id] ?? id,
+    });
+    instance.noteRuntimeEvent("kai", model, error("model"));
+    now.at = NOW + 5 * 60_000;
+    failovers.record({ botId: "kai", threadId: "t1", from: model, to: backup, resetsAt: null, at: now.at });
+    now.at = NOW + 10 * 60_000;
+    expect(failovers.restore("kai", "t1"), "the hour it waits is counted from the move").toBe(false);
+    instance.noteRuntimeEvent("kai", model, { eventId: "e2", provider: "codex", createdAt: new Date(now.at).toISOString(), threadId: "t1", type: "turn.completed", ok: true } as RuntimeEvent);
+    expect(failovers.restore("kai", "t1"), "the model worked, so it goes back now").toBe(true);
+  });
+
+  it("holds a model refused again after its old group ran out, though the other id of that group works", () => {
+    const { instance, now } = takeover();
+    const agentDefault = on("codex", "agent-default");
+    const resolved = on("codex", "gpt-6");
+    instance.noteRuntimeEvent("kai", agentDefault,
+      { ...error("model"), limitModels: ["gpt-6", "agent-default"] } as RuntimeEvent);
+    now.at = NOW + UNNAMED_LIMIT_MS + 60_000;
+    instance.noteRuntimeEvent("kai", resolved, error("model", NOW + 3 * UNNAMED_LIMIT_MS));
+    instance.worked("kai", agentDefault);
+    expect(instance.modelHeld(resolved), "the refusal after the old stretch still holds it").not.toBeNull();
+  });
+
+  it("tells again when an id one refusal held refuses after a turn on another of them worked", () => {
+    const { instance } = takeover();
+    const agentDefault = on("codex", "agent-default");
+    const resolved = on("codex", "gpt-6");
+    instance.noteRuntimeEvent("kai", agentDefault,
+      { ...error("model", NOW + 2 * HOUR), limitModels: ["gpt-6", "agent-default"] } as RuntimeEvent);
+    expect(instance.tell(KAI, agentDefault, { scope: "model", resetsAt: NOW + 2 * HOUR, backup: resolved })).not.toBeNull();
+    expect(instance.firstIncident("kai", agentDefault, "model", NOW + 2 * HOUR)).toBe(true);
+    expect(instance.tell(KAI, agentDefault, { scope: "model", resetsAt: NOW + 2 * HOUR, backup: resolved }), "once for the stretch").toBeNull();
+    instance.worked("kai", resolved);
+    expect(instance.tell(KAI, agentDefault, { scope: "model", resetsAt: NOW + 2 * HOUR, backup: resolved }), "a new stretch once a turn on the allowance worked")
+      .not.toBeNull();
+    expect(instance.firstIncident("kai", agentDefault, "model", NOW + 2 * HOUR)).toBe(true);
   });
 
   it("holds every model one shared allowance covers", () => {
@@ -492,6 +766,18 @@ describe("a sign-out that goes on", () => {
     expect(told).toHaveLength(4);
   });
 
+  it("keeps a newer sign-out when an earlier usage check succeeds", () => {
+    const { instance, now } = takeover();
+    instance.noteSignedOut("claude");
+    const started = ++now.at;
+    now.at++;
+    instance.noteSignedOut("claude");
+    expect(instance.signedIn("claude", started)).toBe(false);
+    expect(instance.stillSignedOut("claude")).toBe(true);
+    expect(instance.signedIn("claude", now.at + 1)).toBe(true);
+    expect(instance.stillSignedOut("claude")).toBe(false);
+  });
+
   it("speaks up when a bot had gone quiet under a long mark, and starts afresh after signing in", () => {
     const dir = freshDir();
     const before = takeover({}, dir);
@@ -512,9 +798,9 @@ describe("a sign-out that goes on", () => {
   it("names the bots with nothing to carry on for them, and leaves out those with a backup", () => {
     const mira = { id: "mira", name: "Mira", modelSelection: CLAUDE_ON };
     const lin = { id: "lin", name: "Lin", modelSelection: CLAUDE_ON };
-    const { instance } = takeover({ where: "on the Cloud", botsOn: () => [mira, lin] as never, signedOutChosen: (botId) => botId === "lin" ? [on("codex", "gpt-6")] : [] });
+    const { instance } = takeover({ where: "on the Cloud", cloud: true, botsOn: () => [mira, lin] as never, signedOutChosen: (botId) => botId === "lin" ? [on("codex", "gpt-6")] : [] });
     expect(instance.tell(KAI, CLAUDE_ON, { scope: "signed-out" }))
-      .toBe("Claude is signed out on the Cloud. Sign in again in Settings → AI to keep using it. Until then Mira can't run: it has no backup.");
+      .toBe("Claude isn't signed in on My Cloud yet. Sign in in Settings → AI to use it. Until then Mira can't run: it has no backup.");
   });
 });
 
@@ -529,16 +815,16 @@ describe("an AI that is signed out", () => {
   };
 
   it("sends new turns to a backup the person chose, says it once with the way to sign in, and goes back once signed in", () => {
-    const { instance, told, record } = takeover({ chosen: () => [on("codex", "gpt-6")], where: "on the Cloud" });
+    const { instance, told, record } = takeover({ chosen: () => [on("codex", "gpt-6")], where: "on the Cloud", cloud: true });
     signedOut(instance);
     expect(instance.heldAtStart(KAI, CLAUDE_ON)).toEqual({ scope: "signed-out" });
     expect(instance.backups("kai", CLAUDE_ON, "signed-out")).toEqual([on("codex", "gpt-6")]);
-    expect(instance.tell(KAI, CLAUDE_ON, { scope: "signed-out" })).toBe("Claude is signed out on the Cloud. Sign in again in Settings → AI to keep using it.");
+    expect(instance.tell(KAI, CLAUDE_ON, { scope: "signed-out" })).toBe("Claude isn't signed in on My Cloud yet. Sign in in Settings → AI to use it.");
     expect(instance.tell(KAI, CLAUDE_ON, { scope: "signed-out", backup: on("codex", "gpt-6") }), "once, not once a turn").toBeNull();
     signedOut(instance);
     expect(instance.carriedOn(KAI, "t2", CLAUDE_ON, on("codex", "gpt-6"), { scope: "signed-out" }))
       .toEqual([{ name: "recovery: Claude is signed out, so Codex took over.", nameCode: "chat.notice.failoverSignedOut", nameParams: { from: "Claude", to: "Codex" }, ok: true }]);
-    expect(told.map((entry) => entry.text)).toEqual(["Claude is signed out on the Cloud. Sign in again in Settings → AI to keep using it."]);
+    expect(told.map((entry) => entry.text)).toEqual(["Claude isn't signed in on My Cloud yet. Sign in in Settings → AI to use it."]);
     expect(record.mock.calls.at(-1)![0]).toMatchObject({ threadId: "t2", why: "signed-out", resetsAt: null });
 
     instance.signedIn("claude");
@@ -547,8 +833,18 @@ describe("an AI that is signed out", () => {
     signedOut(instance);
     expect(instance.carriedOn(KAI, "t3", CLAUDE_ON, on("codex", "gpt-6"), { scope: "signed-out" }), "a new sign-out is told again").toEqual([
       { name: "recovery: Claude is signed out, so Codex took over.", nameCode: "chat.notice.failoverSignedOut", nameParams: { from: "Claude", to: "Codex" }, ok: true },
-      { name: "notice: Claude is signed out on the Cloud, so Kai is using Codex meanwhile. Sign in again in Settings → AI to keep using Claude.", ok: true, setup: true },
+      { name: "notice: Claude isn't signed in on My Cloud yet, so Kai is using Codex meanwhile. Sign in in Settings → AI to use Claude.", ok: true, setup: true },
     ]);
+  });
+
+  it("on a team says only what carries on, by the team's name, and never which other bots wait", () => {
+    const payroll = { id: "payroll", name: "Layoff plan", modelSelection: CLAUDE_ON };
+    const { instance, told } = takeover({ where: "on the Cloud", cloud: true, team: "Northwind", botsOn: () => [payroll] as never });
+    signedOut(instance);
+    expect(instance.tell(KAI, CLAUDE_ON, { scope: "signed-out" })).toBeNull();
+    expect(told).toEqual([]);
+    expect(instance.tell(KAI, CLAUDE_ON, { scope: "signed-out", backup: on("codex", "gpt-6") }))
+      .toBe("Claude isn't signed in on Northwind yet, so Kai is using Codex meanwhile. Sign in in Settings → AI to use Claude.");
   });
 
   it("picks no AI by itself for it, so with no backup chosen the AI is tried as usual", () => {
@@ -595,6 +891,43 @@ describe("an AI that is signed out", () => {
     expect(signedOutStop("quota", "Not logged in · Please run /login")).toBe(false);
   });
 
+  describe("that is signed in, and refused the account", () => {
+    const REFUSED = "Kiro refused this request for the signed-in account. Check its Kiro plan and credits, then try again.";
+    const refuse = (instance: ReturnType<typeof takeover>["instance"]) => {
+      instance.noteRuntimeEvent("kai", CLAUDE_ON, event("runtime.error", { message: REFUSED, setup: true, accountRefused: true }));
+      instance.noteRuntimeEvent("kai", CLAUDE_ON, event("turn.completed", { ok: false, stopReason: "auth_required" }));
+    };
+    const TOOK_OVER = [{ name: "recovery: Claude refused the signed-in account, so Codex took over.", nameCode: "chat.notice.backupAccountRefused", nameParams: { from: "Claude", to: "Codex" }, ok: true }];
+
+    it("still carries later turns on with a backup, and is never called signed out, a restart included", () => {
+      const dir = freshDir();
+      const chosen = { chosen: () => [on("codex", "gpt-6")], where: "on the Cloud", cloud: true };
+      const { instance, told } = takeover(chosen, dir);
+      refuse(instance);
+      expect(instance.tell(KAI, CLAUDE_ON, { scope: "signed-out" }), "its failed turn's own row says it").toBeNull();
+      expect(told.map((entry) => entry.text)).toEqual([REFUSED]);
+      expect(instance.heldAtStart(KAI, CLAUDE_ON)).toEqual({ scope: "signed-out" });
+      expect(instance.carriedOn(KAI, "t2", CLAUDE_ON, on("codex", "gpt-6"), { scope: "signed-out" })).toEqual(TOOK_OVER);
+      expect(takeover(chosen, dir).instance.carriedOn(KAI, "t3", CLAUDE_ON, on("codex", "gpt-6"), { scope: "signed-out" })).toEqual(TOOK_OVER);
+    });
+
+    it("is told in the engine's own sentence, never the vendor's words, which can name the account", () => {
+      const { instance, told } = takeover();
+      instance.noteRuntimeEvent("kai", CLAUDE_ON, event("runtime.error", { message: "octocat must grant access to the acme-example organization.", setup: true, accountRefused: true, shared: { message: REFUSED, text: { key: "chat.notice.kiroAccountRefused" } } }));
+      instance.noteRuntimeEvent("kai", CLAUDE_ON, event("turn.completed", { ok: false, stopReason: "auth_required" }));
+      instance.tell(KAI, CLAUDE_ON, { scope: "signed-out" });
+      expect(told.map((entry) => entry.text)).toEqual([REFUSED]);
+    });
+
+    it("tells a sign-out that follows, in a sign-out's words", () => {
+      const { instance } = takeover({ where: "on the Cloud", cloud: true });
+      refuse(instance);
+      instance.tell(KAI, CLAUDE_ON, { scope: "signed-out" });
+      signedOut(instance);
+      expect(instance.tell(KAI, CLAUDE_ON, { scope: "signed-out" })).toBe("Claude isn't signed in on My Cloud yet. Sign in in Settings → AI to use it.");
+    });
+  });
+
   it("files one incident a sign-out, and another once it was signed in again", () => {
     const { instance } = takeover();
     signedOut(instance);
@@ -620,8 +953,7 @@ it("sends a signed-out AI's turns only to the backups a turn its AI never starte
 
 describe("a conversation moved off Codex while its window was full", () => {
   const rolling = (credits?: unknown) => ({ fetchedAt: new Date(NOW).toISOString(), providers: [{ id: "codex", name: "Codex", driver: "codex", ok: true, error: null, ...parseCodexUsage({
-    rate_limit: { secondary_window: { used_percent: 100, limit_window_seconds: 7 * 86400, reset_at: Math.floor((NOW + 90 * HOUR) / 1000) } },
-    ...(credits ? { credits } : {}),
+    rateLimits: { secondary: { usedPercent: 100, windowDurationMins: 7 * 1440, resetsAt: Math.floor((NOW + 90 * HOUR) / 1000) }, ...(credits ? { credits } : {}) },
   }) }] });
 
   function moved(refused = false) {
@@ -646,13 +978,141 @@ describe("a conversation moved off Codex while its window was full", () => {
   it("goes back at its next turn once credits appear, though the window is still full", () => {
     const { clock, failovers } = moved();
     expect(failovers.restore("kai", "t1"), "the meter still holds Codex").toBe(false);
-    clock.noteUsage(rolling({ has_credits: true, unlimited: false, balance: "12.50" }));
+    clock.noteUsage(rolling({ hasCredits: true, unlimited: false, balance: "12.50" }));
     expect(failovers.restore("kai", "t1")).toBe(true);
   });
 
   it("stays on the backup after a refusal from Codex itself, credits or not", () => {
     const { clock, failovers } = moved(true);
-    clock.noteUsage(rolling({ has_credits: true, unlimited: false, balance: "12.50" }));
+    clock.noteUsage(rolling({ hasCredits: true, unlimited: false, balance: "12.50" }));
     expect(failovers.restore("kai", "t1")).toBe(false);
+  });
+});
+
+describe("a thread whose image turn uses another model", () => {
+  function imageTurn() {
+    const dir = freshDir();
+    const original = on("claude", "claude-sonnet-5");
+    const image = on("codex", "gpt-6");
+    const backup = on("opencode", "go-default");
+    const state = { current: backup, held: true, notes: [] as string[] };
+    const restart = () => new LimitFailovers({
+      file: join(dir, "limit-failovers.json"), now: () => NOW,
+      blockedUntil: (id, model) => state.held && id === image.instanceId && model === image.model ? NOW + HOUR : null,
+      threadModel: () => state.current,
+      switchBack: ({ from }) => { state.current = from; return true; },
+      note: (_, line) => state.notes.push(line), engineName: id => id,
+    });
+    const moves = restart();
+    const { instance, told } = takeover({ record: row => moves.record(row), meterOnly: id => id === image.instanceId }, dir);
+    instance.carriedOn(KAI, "image", image, backup, { scope: "engine", restoreTo: original });
+    return { state, original, backup, restart, told, instance };
+  }
+
+  it("checks the image quota but restores the thread selection after restart", () => {
+    const { state, original, restart, told } = imageTurn();
+    expect(told[0]?.text).toContain("Codex");
+    const moves = restart();
+    expect(moves.restore("kai", "image")).toBe(false);
+    state.held = false;
+    expect(moves.restore("kai", "image")).toBe(true);
+    expect(state.current).toEqual(original);
+    expect(state.notes[0]).toBe("codex's limit has reset, so this conversation is back on claude.");
+  });
+
+  it("keeps the first hold and restore target across another fallback", () => {
+    const { state, original, backup, restart, instance } = imageTurn();
+    state.current = on("other", "other-model");
+    instance.carriedOn(KAI, "image", backup, state.current, { scope: "signed-out" });
+    const moves = restart();
+    expect(moves.restore("kai", "image")).toBe(false);
+    state.held = false;
+    expect(moves.restore("kai", "image")).toBe(true);
+    expect(state.current).toEqual(original);
+  });
+
+  it("leaves a manual switch alone", () => {
+    const { state, restart } = imageTurn();
+    state.current = on("manual", "picked");
+    state.held = false;
+    expect(restart().restore("kai", "image")).toBe(false);
+    expect(state.current).toEqual(on("manual", "picked"));
+    expect(restart().list()).toEqual([]);
+  });
+});
+
+it("keeps another OpenCode provider available after a weekly/monthly limit refusal", () => {
+  const from = on("opencode", "zai-coding-plan/glm-5.4");
+  const backup = on("opencode", "cline-pass/glm-5.3-flash");
+  const { instance } = takeover({
+    engines: () => [engine("opencode", "opencode", [from.model, backup.model])],
+    chosen: () => [backup],
+  });
+  const message = "[1310][Weekly/Monthly Limit Exhausted. Your limit will reset tomorrow]";
+  const error = { code: -32603, message, data: { errorName: "APIError" } };
+  const facts = acpLimitFacts({
+    error, message, code: classifyOpenCodeError(error), words: LIMIT_WORDS,
+    scope: (resolve) => resolve(from.model), limitFacts: openCodeLimitFacts,
+  });
+  expect(instance.weighBackups("kai", from, facts?.limit).backups).toEqual([backup]);
+  expect(facts?.limitModels).toEqual([from.model]);
+});
+
+describe("Antigravity separate allowances", () => {
+  it("uses the allowance's meter reset time on unnamed refusals, names the allowance, and steps through backups", () => {
+    const geminiWeekly = NOW + 96 * HOUR;
+    const sharedFiveHour = NOW + 3 * HOUR;
+    const agyGemini = on("antigravity", "gemini-4-argon");
+    const agyClaude = on("antigravity", "claude-sonnet-5-5");
+    const ownClaude = on("claude", "claude-sonnet-5-5");
+    const codex = on("codex", "gpt-6");
+    const clock = new LimitResetClock({
+      accounts: () => [{ id: "antigravity", name: "Antigravity", driver: "antigravity", environment: {} }],
+      now: () => NOW,
+    });
+    clock.noteUsage({
+      fetchedAt: new Date(NOW).toISOString(),
+      providers: [{
+        id: "antigravity", name: "Antigravity", driver: "antigravity", ok: true, error: null, plan: null,
+        fiveHour: { available: true, usedPercent: 100, remainingPercent: 0, resetsAt: new Date(sharedFiveHour).toISOString(), meter: "Claude and GPT models" },
+        weekly: { available: true, usedPercent: 100, remainingPercent: 0, resetsAt: new Date(geminiWeekly).toISOString(), meter: "Gemini Models" },
+        extra: [],
+        models: [
+          { name: "Gemini Models", windows: [{ label: "Weekly", usedPercent: 100, remainingPercent: 0, resetsAt: new Date(geminiWeekly).toISOString() }] },
+          { name: "Claude and GPT models", windows: [{ label: "5-hour", usedPercent: 100, remainingPercent: 0, resetsAt: new Date(sharedFiveHour).toISOString() }] },
+        ],
+      }],
+    });
+    const { instance, told } = takeover({
+      engines: () => [
+        engine("codex", "codex", ["gpt-6"]),
+        engine("antigravity", "antigravityAgent", ["gemini-4-argon", "claude-sonnet-5-5"]),
+        engine("claude", "claudeAgent", ["claude-sonnet-5-5"]),
+      ],
+      chosen: () => [agyGemini, agyClaude, ownClaude],
+      blockedUntil: (id) => (id === "codex" ? NOW + 24 * HOUR : null),
+      allowanceResetAt: (id, model) => clock.allowanceResetAt(id, model),
+    });
+
+    const refusal = (limitModels: string[]): RuntimeEvent => ({
+      eventId: "e1", provider: "antigravityAgent", createdAt: new Date(NOW).toISOString(),
+      threadId: "t1", type: "runtime.error", message: "limit reached", limit: "model", limitModels,
+    } as RuntimeEvent);
+
+    instance.noteRuntimeEvent("kai", agyGemini, refusal(["gemini-4-argon"]));
+    expect(instance.modelHeld(agyGemini)).toEqual({ until: NOW + MODEL_HOLD_MS, resetsAt: geminiWeekly, scope: "model" });
+    expect(instance.modelHeld(agyClaude), "Claude & GPT allowance is not held by a Gemini refusal").toBeNull();
+    expect(instance.routineBackupTarget({ ...KAI, modelSelection: agyGemini }, "model", { ownSubscription: false, startupRecovery: false }))
+      .toEqual({ failed: agyGemini, scope: "model", target: agyClaude, driverKind: "antigravityAgent" });
+
+    instance.tell(KAI, agyGemini, { scope: "model", resetsAt: geminiWeekly, backup: agyClaude });
+    expect(told[0]?.text).toContain("antigravity (Gemini Argon models)");
+
+    instance.noteRuntimeEvent("kai", agyClaude, refusal(["claude-sonnet-5-5"]));
+    expect(instance.modelHeld(agyClaude), "uses the 3-hour Claude & GPT reset rather than the 1-hour guess")
+      .toEqual({ until: sharedFiveHour, resetsAt: sharedFiveHour, scope: "model" });
+    expect(instance.routineBackupTarget({ ...KAI, modelSelection: agyClaude }, "model", { ownSubscription: false, startupRecovery: false }))
+      .toEqual({ failed: agyClaude, scope: "model", target: ownClaude, driverKind: "antigravityAgent" });
+    expect(instance.takeoverAtStart(KAI, codex, [agyGemini, agyClaude, ownClaude])?.to).toEqual(ownClaude);
   });
 });

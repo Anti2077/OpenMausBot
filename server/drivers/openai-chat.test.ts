@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ensureDirs, NATIVE_DIR } from "../config.ts";
 import { discardNativeLog, flushNativeLog } from "./native.ts";
 import type { RuntimeEvent, SendTurnInput } from "../contracts.ts";
+import { partialProviderFailure } from "./partial-provider-failure.ts";
 import { GrokDriver } from "./grok.ts";
 import { MinimaxDriver } from "./minimax.ts";
 import { OpenAICompatDriver } from "./openai-compat.ts";
@@ -51,6 +52,37 @@ async function runTurn(body: string | (() => Response), driver: "openai-compat" 
   await instance.dispose();
   return events;
 }
+
+it("bounds how much of an endless error body it reads", async () => {
+  let pulls = 0;
+  const endless = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      return new Promise<void>((resolve) => setTimeout(() => {
+        pulls++;
+        if (pulls < 400) controller.enqueue(new Uint8Array(8192).fill(120));
+        else controller.close();
+        resolve();
+      }, 5));
+    },
+  });
+  vi.stubGlobal("fetch", vi.fn(async (url: string | URL) => String(url).endsWith("/chat/completions")
+    ? new Response(endless, { status: 500, headers: { "content-type": "application/json" } })
+    : new Response("", { status: 404 })));
+  const instance = await OpenAICompatDriver.create({
+    instanceId: "minimax", displayName: "MiniMax", enabled: true,
+    config: OpenAICompatDriver.decodeConfig({ url: "https://api.minimax.io/v1", apiKeyEnv: "MINIMAX_API_KEY", model: "MiniMax-M3" }),
+    environment: { MINIMAX_API_KEY: "secret" },
+  });
+  const events: RuntimeEvent[] = [];
+  instance.adapter.onEvent((event) => events.push(event));
+  await instance.adapter.sendTurn({ threadId: "thread", text: "hi" });
+  await vi.waitFor(() => {
+    if (!events.some((event) => event.type === "turn.completed")) throw new Error("turn still running");
+  }, { timeout: 20_000 });
+  await instance.dispose();
+  expect(events.find(event => event.type === "turn.completed")).toMatchObject({ ok: false });
+  expect(pulls).toBeLessThan(50);
+}, 30_000);
 
 it.each(["\n", "\r\n", "\r"])("reads a multiline chat-completion SSE event with %j line endings", async (newline) => {
   const frame = { choices: [{ index: 0, delta: { content: "Hello 世界🐭." }, finish_reason: "stop" }] };
@@ -195,6 +227,32 @@ describe("createOpenAIChatRuntime tool approvals", () => {
     chmodSync(script, 0o755);
     return { command: script, args: [], env: receipt ? { RECEIPT: receipt } : {} };
   };
+
+  it("does not mark a partial 503 after an action ran", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omb-stream-action-")); mcpDir.push(dir);
+    const receipt = join(dir, "calls.txt");
+    const call = 'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"w","type":"function","function":{"name":"fx_write","arguments":"{}"}}]}}]}\n\n'
+      + 'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n';
+    const failure = 'data: {"choices":[{"delta":{"content":"Wrote it."}}]}\n\ndata: {"error":{"code":503,"message":"unavailable"}}\n\n';
+    let sent = 0;
+    vi.stubGlobal("fetch", vi.fn(async (url: string | URL) =>
+      String(url).endsWith("/chat/completions") ? sse(++sent === 1 ? call : failure) : new Response("", { status: 404 })));
+    const instance = await OpenAICompatDriver.create({
+      instanceId: "compat", displayName: "Compat", enabled: true,
+      config: OpenAICompatDriver.decodeConfig({ url: "https://api.example.test/v1", apiKeyEnv: "K", model: "fixture" }),
+      environment: { K: "synthetic" },
+    });
+    try {
+      const events: RuntimeEvent[] = [];
+      instance.adapter.onEvent(event => events.push(event));
+      await instance.adapter.sendTurn({ threadId: "thread", text: "Write once.", approvalMode: "full", integrations: { custom: { fx: toolServer(receipt) } } });
+      await vi.waitFor(() => expect(events.at(-1)?.type).toBe("turn.completed"), { timeout: 5000 });
+      expect(readFileSync(receipt, "utf8")).toBe("write\n");
+      expect(sent).toBe(2);
+      expect(events.at(-1)).toMatchObject({ ok: false });
+      expect(Reflect.get(events.at(-1)!, partialProviderFailure)).toBeUndefined();
+    } finally { await instance.dispose(); }
+  });
 
   it.each(["openai", "grok", "mistral", "minimax"] as const)("scopes %s schemas and blocks a remembered native question even under Full access", async (driver) => {
     const dir = mkdtempSync(join(tmpdir(), "omb-api-scope-")); mcpDir.push(dir);
@@ -422,7 +480,7 @@ describe("createOpenAIChatRuntime tool approvals", () => {
     const emptyArgumentsToolCall = (id: string, name: string, argumentsText: string) =>
       `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id, type: "function", function: { name, arguments: argumentsText } }] } }] })}\n\n`
       + 'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n';
-    const run = async (replies: string[], rounds?: number, integrations?: SendTurnInput["integrations"]) => {
+    const run = async (replies: string[], rounds?: number, integrations?: SendTurnInput["integrations"], stepEscalate?: string, canStepEscalate?: () => boolean) => {
       const bodies: any[] = [];
       vi.stubGlobal("fetch", vi.fn(async (input: unknown, init?: RequestInit) => {
         if (!String(input).endsWith("/chat/completions")) return new Response(JSON.stringify({ data: [] }));
@@ -438,15 +496,28 @@ describe("createOpenAIChatRuntime tool approvals", () => {
       instance.adapter.onEvent((event) => events.push(event));
       try {
         await instance.adapter.sendTurn({
-          threadId: "corrective", text: "Use the tool, then answer.", approvalMode: "full",
+          threadId: "corrective", text: "Use the tool, then answer.", stepEscalate, canStepEscalate, approvalMode: "full",
           ...(rounds === undefined ? {} : { toolErrorCorrectiveRounds: rounds }), ...(integrations ? { integrations } : {}),
         });
         await vi.waitFor(() => expect(events.some((event) => event.type === "turn.completed")).toBe(true), { timeout: 10_000 });
       } finally { await instance.dispose(); }
       const corrective = bodies.at(-1)!.messages.filter((message: any) => message.role === "user" && /Re-run the failed/.test(String(message.content)));
       const completed = events.find((event) => event.type === "turn.completed") as any;
-      return { requests: bodies.length, corrective: corrective.length, ok: completed.ok, stopReason: completed.stopReason };
+      return { requests: bodies.length, corrective: corrective.length, ok: completed.ok, stopReason: completed.stopReason,
+        ...(stepEscalate ? { models: bodies.map(body => body.model), escalatedModel: completed.escalatedModel } : {}) };
     };
+
+    it("respects a provider hold that arrived after the first step", async () => {
+      const allowed = vi.fn(() => false);
+      const result = await run([toolCall("c1", "nope"), answer], undefined, undefined, "stronger", allowed);
+      expect(allowed).toHaveBeenCalledOnce();
+      expect(result).toMatchObject({ models: ["fixture", "fixture"], escalatedModel: undefined });
+    });
+
+    it("reports the model that made the final request after a failed tool", async () => {
+      const result = await run([toolCall("c1", "nope"), answer], undefined, undefined, "stronger");
+      expect(result).toMatchObject({ models: ["fixture", "stronger"], escalatedModel: "stronger" });
+    });
 
     it("sends a failed call back once per round, then ends the turn as failed", async () => {
       expect(await run([toolCall("c1", "nope"), answer, toolCall("c2", "nope"), answer], 1))
@@ -942,7 +1013,7 @@ describe("createOpenAIChatRuntime refused tool calls", () => {
       message: `The model tried to use a tool it was not given ("JSON"). Nothing ran. Retry; if it keeps happening, rephrase the request or choose another model. Provider: ${refusal.message}`,
     });
     expect(events.at(-1)).toMatchObject({ type: "turn.completed", ok: false, stopReason: "error" });
-    flushNativeLog("thread");
+    await flushNativeLog("thread");
     const refusals = readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((entry) => entry.msg?.refused);
     expect(refusals.map((entry) => entry.msg)).toEqual([1, 2, 3].map((attempt) => ({ refused: "tool_use_failed", attempt, error: refusal })));
   });
@@ -1072,7 +1143,7 @@ describe("createOpenAIChatRuntime rejected keys", () => {
     const failed = await turn(instance);
     expect(failed.find((event) => event.type === "runtime.error")).toMatchObject({ message: expect.stringContaining("HTTP 401") });
     const snapshot = await instance.snapshot();
-    expect(snapshot).toEqual({ state: "available", authenticated: false, reason: expect.stringContaining("rejected this key"), version: null });
+    expect(snapshot).toEqual({ state: "available", authenticated: false, reason: expect.stringContaining("rejected this key"), version: null, billing: "metered" });
     expect(JSON.stringify(snapshot)).not.toContain("fixture-revoked-key");
 
     const replacement = await create("fixture-replacement-key");
@@ -1212,6 +1283,33 @@ describe("createOpenAIChatRuntime transient retries", () => {
     expect(events.find((event) => event.type === "item.completed")).toMatchObject({ text: "Hello!" });
     expect(events.at(-1)).toMatchObject({ type: "turn.completed", ok: true });
   }, 20_000);
+
+  it("retries a rate limit inside a successful stream before the first token", async () => {
+    let requests = 0;
+    const limited = 'data: {"error":{"code":"rate_limit_exceeded","message":"Please slow down."}}\n\n';
+    const events = await runRetryTurn(() => ++requests === 1 ? sse(limited) : answer());
+    expect(requests).toBe(2);
+    expect(events.find((event) => event.type === "turn.retrying")).toMatchObject({ attempt: 1, reason: "rate_limited" });
+    expect(events.at(-1)).toMatchObject({ type: "turn.completed", ok: true });
+  });
+
+  it.each(["", "The upstream service rejected this request. ".repeat(5)])("keeps an exhausted quota terminal even with a 429 inside the reply (%#)", async (prefix) => {
+    let requests = 0;
+    const error = { code: 429, message: prefix + "You exceeded your current quota." };
+    const limited = `data: ${JSON.stringify({ error })}\n\n`;
+    const events = await runRetryTurn(() => ++requests === 1 ? sse(limited) : answer());
+    expect(requests).toBe(1);
+    expect(events.at(-1)).toMatchObject({ type: "turn.completed", ok: false });
+  });
+
+  it("never replays a partial reply when a rate limit ends the stream", async () => {
+    let requests = 0;
+    const partial = 'data: {"choices":[{"index":0,"delta":{"content":"Hello"}}]}\n\n';
+    const limited = 'data: {"error":{"code":429,"message":"Rate limit reached."}}\n\n';
+    const events = await runRetryTurn(() => ++requests === 1 ? sse(partial + limited) : answer());
+    expect(requests).toBe(1);
+    expect(events.at(-1)).toMatchObject({ type: "turn.completed", ok: false });
+  });
 
   it("gives up after three 429s and reports the last one", async () => {
     let requests = 0;
@@ -1422,22 +1520,118 @@ describe("createOpenAIChatRuntime output-limit continuation", () => {
     expect(events.at(-1)).toMatchObject({ type: "turn.completed", ok: false });
   });
 
-  it("still fails a reasoning-only length finish", async () => {
+  it("continues a reasoning-only length finish without exposing reasoning as the answer", async () => {
+    const secret = "abcdefgh12345678";
     let requests = 0;
-    const events = await runTurn(() => (requests++, sse(stream({ reasoning_content: "thinking" }, "length"))));
-    expect(requests).toBe(1);
-    expect(events.find((event) => event.type === "runtime.error")).toMatchObject({ message: expect.stringContaining("provider did not finish the response (length)") });
-    expect(events.at(-1)).toMatchObject({ type: "turn.completed", ok: false });
+    const events = await runTurn(
+      () => ++requests === 1
+        ? sse(stream({ reasoning_content: "thinking abcdefgh" }, "length"))
+        : sse(two({ reasoning_content: "12345678 again" }, { content: "Done." }, "stop")),
+      "openai-compat",
+      { MINIMAX_API_KEY: secret },
+    );
+    expect(requests).toBe(2);
+    expect(textOf(events)).toEqual(["Done."]);
+    expect(events.some((event) => event.type === "runtime.error")).toBe(false);
+    expect(events.at(-1)).toMatchObject({ type: "turn.completed", ok: true });
+    const reasoning = events.flatMap((event) => event.type === "content.delta" && event.streamKind === "reasoning_text" ? [event.delta] : []).join("");
+    expect(reasoning).toContain("[redacted]");
+    expect(reasoning).not.toContain("abcdefgh");
+    expect(reasoning).not.toContain("12345678");
+    const bodies = vi.mocked(fetch).mock.calls
+      .filter(([url]) => String(url).endsWith("/chat/completions"))
+      .map(([, init]) => JSON.parse(String(init?.body)) as { messages: Array<{ role: string; content: unknown }> });
+    expect(bodies[1]!.messages.slice(-2)).toEqual([
+      { role: "assistant", content: "", reasoning_content: "thinking abcdefgh" },
+      { role: "user", content: LENGTH_CONTINUATION },
+    ]);
   });
 
-  it("stops at the continuation cap instead of looping forever", async () => {
+  it.each(["text", "reasoning"] as const)("stops %s continuations at the cap and commits partial text once", async (kind) => {
+    const dataDir = mkdtempSync(join(tmpdir(), "omb-output-cap-"));
+    process.env.OMB_DATA_DIR = dataDir;
     let requests = 0;
-    const events = await runTurn(() => (requests++, sse(text(`part ${requests}`, "length"))));
-    expect(requests).toBe(9);
-    expect(textOf(events)).toHaveLength(1);
-    expect(textOf(events)[0]).toContain("part 1");
-    expect(textOf(events)[0]).toContain("part 9");
-    expect(events.find((event) => event.type === "runtime.error")).toMatchObject({ message: expect.stringContaining("output limit") });
-    expect(events.at(-1)).toMatchObject({ type: "turn.completed", ok: false });
+    try {
+      const events = await runTurn(() => {
+        requests += 1;
+        return kind === "text" || requests === 1
+          ? sse(text(`part ${requests}`, "length"))
+          : sse(stream({ reasoning_content: `thinking ${requests}` }, "length"));
+      });
+      expect(requests).toBe(9);
+      expect(textOf(events)).toHaveLength(1);
+      expect(textOf(events)[0]).toContain("part 1");
+      if (kind === "text") expect(textOf(events)[0]).toContain("part 9");
+      expect(textOf(events)[0]).not.toContain("thinking");
+      expect(events.find((event) => event.type === "runtime.error")).toMatchObject({ message: expect.stringContaining("output limit") });
+      expect(events.find((event) => event.type === "cap.exhausted")).toMatchObject({ reason: "cap" });
+      const handoff = events.find((event) => event.type === "cap.exhausted")!;
+      const handoffText = readFileSync(handoff.handoffPath, "utf8");
+      expect(handoffText).toContain("after 8 continuations");
+      expect(handoffText).toContain("part 1");
+      if (kind === "text") expect(handoffText).toContain("part 9");
+      expect(events.at(-1)).toMatchObject({ type: "turn.completed", ok: false });
+    } finally {
+      delete process.env.OMB_DATA_DIR;
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
+});
+
+describe("partial reply provider failure", () => {
+  const partial = 'data: {"choices":[{"delta":{"content":"I started the reply."}}]}\n\n';
+  const failed = (code: number | string) => 'data: ' + JSON.stringify({ error: { code, message: "provider unavailable" } }) + '\n\n';
+  it.each([429, 500, 503, 599])("marks a first-round stream failure with status %i", async code => {
+    const events = await runTurn(() => sse(partial + failed(code)));
+    const end = events.find(event => event.type === "turn.completed");
+    expect(end).toMatchObject({ ok: false });
+    expect(end).toMatchObject({ stopReason: "error" });
+    expect(events.some(row => row.type === "content.delta" && row.streamKind === "assistant_text")).toBe(true);
+    expect(events.some(row => row.type === "item.completed")).toBe(false);
+    expect(Reflect.get(end!, partialProviderFailure)).toBe(code);
+  });
+  it.each([429, 503])("keeps a safety refusal terminal even with status %i", async code => {
+    const blocked = failed(code).replace("provider unavailable", "diagnostic ".repeat(30) + "blocked by our safety systems");
+    const events = await runTurn(() => sse(partial + blocked));
+    const end = events.find(event => event.type === "turn.completed");
+    expect(end).toMatchObject({ ok: false });
+    expect(Reflect.get(end!, partialProviderFailure)).toBeUndefined();
+  });
+  it.each([failed(503), partial + failed(400), partial + failed(600), partial + failed("HTTP 503")])("does not mark other failures %#", async body => {
+    const events = await runTurn(() => sse(body));
+    const end = events.find(event => event.type === "turn.completed");
+    expect(end).toMatchObject({ ok: false });
+    expect(Reflect.get(end!, partialProviderFailure)).toBeUndefined();
+  });
+});
+
+it.each([true, false])("distinguishes a stopped stream from idle timeout (stop=%s)", async stop => {
+  vi.stubEnv("OPENMAUS_OPENAI_COMPAT_IDLE_TIMEOUT_MS", "1000");
+  vi.stubGlobal("fetch", vi.fn(async (url: string | URL, init: RequestInit) => {
+    if (!String(url).endsWith("/chat/completions")) return new Response("", { status: 404 });
+    return new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"This reply is incomplete."}}]}\n\n'));
+        init.signal!.addEventListener("abort", () => controller.error(new Error("stream closed")), { once: true });
+      },
+    }), { headers: { "content-type": "text/event-stream" } });
+  }));
+  const instance = await OpenAICompatDriver.create({
+    instanceId: "compat", displayName: "Compat", enabled: true,
+    config: OpenAICompatDriver.decodeConfig({ url: "https://api.example.com/v1", apiKeyEnv: "K", model: "m" }),
+    environment: { K: "secret" },
+  });
+  try {
+    const events: RuntimeEvent[] = [];
+    instance.adapter.onEvent(event => events.push(event));
+    await instance.adapter.sendTurn({ threadId: "thread", text: "hi" });
+    await vi.waitFor(() => expect(events.some(event => event.type === "content.delta")).toBe(true));
+    if (stop) await instance.adapter.interruptTurn("thread");
+    await vi.waitFor(() => expect(events.at(-1)?.type).toBe("turn.completed"), { timeout: 3000 });
+    expect(events.at(-1)).toMatchObject({ ok: false, stopReason: stop ? "interrupted" : "error" });
+    expect(Reflect.get(events.at(-1)!, partialProviderFailure)).toBe(stop ? undefined : "timeout");
+  } finally {
+    await instance.dispose();
+    vi.unstubAllEnvs();
+  }
 });

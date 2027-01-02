@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { createServer as createNetServer } from "node:net";
 import { gzipSync } from "node:zlib";
 import { Header } from "tar";
+import { createWatchState, type WatchData } from "./app-watch/state.ts";
 import { browserProfilesRoot } from "./browser-engine.ts";
 import { openRuntimeStore } from "./runtime/store.ts";
 import type { Assignment } from "./runtime/types.ts";
@@ -38,9 +39,19 @@ const RUNTIME_LIVE_ROW: Assignment = {
 delete (RUNTIME_LIVE_ROW as { outcome?: unknown }).outcome;
 delete (RUNTIME_LIVE_ROW as { finishedAt?: unknown }).finishedAt;
 delete (RUNTIME_LIVE_ROW as { question?: unknown }).question;
+const WATCH_ROW = { botId: "bot", threadId: "thread", app: "gmail", accountId: "ca_1" };
+const FOLLOW_ROW = { ...WATCH_ROW, id: "follow", subjectId: "t1", to: ["dana@x.com"], title: "Offer", startedAt: 5_000 };
+const APP_WATCH: WatchData = {
+  version: 1, watches: [{ ...WATCH_ROW, id: "on", state: "on", rules: [] }, { ...WATCH_ROW, id: "stopped", state: "stopped", rules: [] }], followed: [FOLLOW_ROW],
+  items: [{ happening: { eventId: "e1", app: "gmail", accountId: "ca_1", itemId: "m1", subjectId: "t1", from: "Dana", title: "Re: Offer", preview: "Yes", at: 6_000 }, stage: "waiting", since: 6_000 }],
+  checks: [], cards: [], sending: { id: "s1", botId: "bot", threadId: "thread", title: "Dana answered", urgent: true, items: ["m1"], answered: ["follow"], offered: [] },
+  sent: [{ id: "p1", botId: "bot", threadId: "thread", at: 5_000, own: true, mail: { app: "gmail", to: ["eli@x.com"], subject: "Lunch" } }],
+  offers: [{ id: "o1", botId: "bot", threadId: "thread", accounts: [{ app: "gmail", accountId: "ca_1", name: "me@x.com" }] }],
+  botSent: [{ key: "k0", at: 5_000 }], lost: ["ca_1"], seen: ["m1"], gone: [], arriving: [], took: [], counts: {},
+};
 const scratch: string[] = [];
 function directory(): string {
-  const path = mkdtempSync(join(tmpdir(), "omb-workspace-backup-"));
+  const path = mkdtempSync(join(tmpdir(), "omb-bk-"));
   scratch.push(path);
   return path;
 }
@@ -56,10 +67,13 @@ function fixture(root: string): DatabaseSync {
   json(join(root, "bots.json"), [{ id: "bot", threadId: "thread", cwd: join(root, "task-workspaces", "bot", "thread"), soul: `Each morning read ${root}/notes.md.`, avatarUrl: "/api/attachments/avatar.png", avatarCrop: "circle", voice: "source-provider-voice", tasks: [{ threadId: "thread", cwd: join(root, "task-workspaces", "bot", "thread") }] }]);
   json(join(root, "groups.json"), [{ id: "room", memberIds: ["bot"], cwd: "/external/project" }]);
   json(join(root, "routines.json"), { version: 1, routines: [{ id: "routine", enabled: true }], runs: [{ id: "waiting", status: "queued" }, { id: "historical", status: "completed" }] });
+  json(join(root, "webhooks-events.json"), { version: 1, webhooks: [{ id: "route", automationId: "code", enabled: true, secretHash: "c".repeat(64), sealedSecret: "sealed-code-secret" }] });
+  json(join(root, "app-triggers-events.json"), { version: 1, triggers: [{ id: "app", automationId: "code", enabled: true }] });
   json(join(root, "webhooks.json"), { version: 1, webhooks: [{ id: "hook", endpointId: "endpoint", enabled: true, secretHash: "a".repeat(64), sealedSecret: "sealed-webhook-secret" }], deliveries: [{ id: "delivery" }],
     deleted: [{ at: 1, webhook: { id: "gone", endpointId: "gone-endpoint", secretHash: "c".repeat(64), sealedSecret: "sealed-deleted-secret" } }] });
   json(join(root, "calendar-calls.json"), { version: 1, calls: [{ id: "call", nextRunAt: 100 }] });
   json(join(root, "app-triggers.json"), { version: 1, pollerId: "poller-source-0001", cursor: 4, triggers: [{ id: "trigger", botId: "bot", enabled: true }], attempts: [], deleted: [] });
+  json(join(root, "app-watch.json"), APP_WATCH);
   json(join(root, "delegations.json"), { thread: [{ id: "pending" }] });
   const runtime = openRuntimeStore(join(root, "runtime.db"));
   try {
@@ -122,7 +136,17 @@ function caseSensitiveTempFolder(): boolean {
 afterEach(() => { for (const root of scratch.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
 describe("encrypted full workspace backups", () => {
+  it("keeps private messages and SQLite sidecars out of portable backups", () => {
+    for (const suffix of ["", "-wal", "-shm", "-journal"]) expect(omittedFromWorkspaceBackup("team-direct/messages.sqlite" + suffix)).toBe(true);
+  });
   it("leaves waits out of backups and Cloud sends", () => expect(omittedFromWorkspaceBackup("waits.json")).toBe(true));
+
+  it("leaves the record of who uploaded each file out of backups: it names private conversations' uploads and does not fit restored files", () => {
+    expect(omittedFromWorkspaceBackup("upload-senders.json")).toBe(true);
+    // The temporary copy an interrupted save leaves behind (atomic.ts), and nothing else that merely starts the same way.
+    expect(omittedFromWorkspaceBackup("upload-senders.json.4242.123e4567-e89b-42d3-a456-426614174000.tmp")).toBe(true);
+    expect(omittedFromWorkspaceBackup("upload-senders.json.notes")).toBe(false);
+  });
   it("leaves the Grok Bot connector's key out of backups and Cloud sends", () => expect(omittedFromWorkspaceBackup("grok-connector-key")).toBe(true));
 
   it("carries no waits, and a restore ends the waits already here, keeping them in the safety copy", async () => {
@@ -145,6 +169,33 @@ describe("encrypted full workspace backups", () => {
     expect(readFileSync(join(target, "notes.md"), "utf8")).toBe("kept");
     expect(existsSync(join(target, "waits.json"))).toBe(false);
     expect(readFileSync(join(result.safetyCopyPath!, "data", "waits.json"), "utf8")).toBe(here);
+  });
+
+  it("a restore keeps this computer's own place at the connected-apps service: with another's, events are skipped or not read", async () => {
+    const source = directory();
+    json(join(source, "app-triggers.json"), { version: 1, pollerId: "poller-source-0001", cursor: 40, triggers: [{ id: "trigger", botId: "bot", enabled: true }], attempts: [], deleted: [], watched: { triggers: { "gmail:a": "ti_source" }, lost: [] } });
+    const exported = await createWorkspaceBackup(source, { password: PASSWORD });
+    const restored = async (own?: object) => {
+      const target = directory();
+      if (own) json(join(target, "app-triggers.json"), { version: 1, triggers: [], attempts: [], deleted: [], ...own });
+      commitPendingWorkspaceRestore(target, (await stageWorkspaceBackup(target, exported.path, { password: PASSWORD })).id);
+      expect(applyPendingWorkspaceRestore(target)).toMatchObject({ restored: true });
+      return readJson(join(target, "app-triggers.json"));
+    };
+    const own = { pollerId: "poller-target-0001", cursor: 7, watched: { triggers: { "gmail:a": "ti_target" }, lost: ["b"] } };
+    expect(await restored(own)).toMatchObject({ ...own, triggers: [{ id: "trigger", enabled: false }] });
+    // A damaged one here never makes the restored one unreadable.
+    for (const damaged of [{ ...own, pollerId: 7 }, { ...own, cursor: "7" }, { ...own, cursor: -1 }]) {
+      const after = await restored(damaged);
+      expect(after).toMatchObject({ cursor: 0, pollerId: expect.stringMatching(/^[A-Za-z0-9_-]{8,64}$/) });
+      expect(after).not.toHaveProperty("watched");
+    }
+    expect(await restored({ ...own, watched: { triggers: ["ti_target"] } })).toMatchObject({ pollerId: own.pollerId, cursor: 7 });
+    const fresh = await restored();
+    expect(fresh).toMatchObject({ cursor: 0, triggers: [{ id: "trigger", enabled: false }] });
+    expect(fresh.pollerId).toMatch(/^[A-Za-z0-9_-]{8,64}$/);
+    expect(fresh.pollerId).not.toBe("poller-source-0001");
+    expect(fresh).not.toHaveProperty("watched");
   });
 
   it("stops the export's worker when its signal does, leaving no backup behind", async () => {
@@ -213,6 +264,7 @@ describe("encrypted full workspace backups", () => {
       expect(existsSync(join(data, "cloud-owner.json"))).toBe(false);
       expect(existsSync(join(data, "data-format.json"))).toBe(false);
       expect(readJson(join(data, "config.json"))).toEqual({ language: "ja" });
+      expect(readJson(join(data, "webhooks-events.json")).webhooks[0]).toEqual({ id: "route", automationId: "code", enabled: true });
       expect(readJson(join(data, "webhooks.json")).webhooks[0]).not.toHaveProperty("secretHash");
       expect(readFileSync(join(data, "webhooks.json"), "utf8")).not.toContain("sealed-");
       expect(commitPendingWorkspaceRestore(target, staged.id)).toMatchObject({ id: staged.id, restartRequired: true });
@@ -258,11 +310,20 @@ describe("encrypted full workspace backups", () => {
       expect(readJson(join(target, "routines.json"))).toMatchObject({ routines: [{ enabled: false }], runs: [{ status: "failed" }, { status: "completed" }] });
       // A restore counts as a change to each routine, so nothing later reads an old stamp as the moment something else switched it off.
       expect(Date.now() - readJson(join(target, "routines.json")).routines[0].updatedAt).toBeLessThan(5 * 60_000);
+      expect(readJson(join(target, "webhooks-events.json")).webhooks[0]).toMatchObject({ enabled: false, automationId: "code" });
+      expect(readJson(join(target, "app-triggers-events.json")).triggers[0]).toMatchObject({ enabled: false, automationId: "code" });
       expect(readJson(join(target, "webhooks.json"))).toMatchObject({ webhooks: [{ enabled: false }], deliveries: [{ id: "delivery" }] });
       expect(readJson(join(target, "webhooks.json")).webhooks[0].secretHash).toMatch(/^[a-f0-9]{64}$/);
       expect(readJson(join(target, "webhooks.json")).webhooks[0].secretHash).not.toBe("a".repeat(64));
       expect(readJson(join(target, "calendar-calls.json")).calls[0].nextRunAt).toBeNull();
       expect(readJson(join(target, "app-triggers.json")).triggers).toEqual([{ id: "trigger", botId: "bot", enabled: false }]);
+      // The bots stop watching and following as well, and nothing that waited is told from the restored copy.
+      const { sending: _sending, ...watching } = APP_WATCH;
+      const restoredWatching = { ...watching, watches: [{ ...WATCH_ROW, id: "on", state: "stopped", rules: [] }, { ...WATCH_ROW, id: "stopped", state: "stopped", rules: [] }], followed: [{ ...FOLLOW_ROW, closed: true }], items: [], sent: [], lost: [],
+        // What was on waits for a move home to switch it on; nothing else does.
+        gone: expect.any(Array), arriving: [{ botId: "bot", at: expect.any(Number), record: expect.objectContaining({ enabled: true }) }] };
+      expect(readJson(join(target, "app-watch.json"))).toEqual(restoredWatching);
+      expect(createWatchState(join(target, "app-watch.json"), () => FOLLOW_ROW.startedAt).get()).toEqual(restoredWatching);
       expect(readJson(join(target, "delegations.json"))).toEqual({});
       expect(existsSync(join(target, "runtime.db-wal"))).toBe(false);
       const restoredRuntime = new DatabaseSync(join(target, "runtime.db"), { readOnly: true });
@@ -401,6 +462,11 @@ describe("encrypted full workspace backups", () => {
         writeFileSync(join(root, path), root === source ? "SOURCE_SAVED_SECRET" : "DESTINATION_SAVED_SECRET");
       }
     }
+    const grants = [`vm-homes/${"a".repeat(64)}.folders.json`, `vm-homes/${"b".repeat(64)}.folders.json.123.abc-def.tmp`];
+    for (const grant of grants) {
+      writeFileSync(join(source, grant), "SOURCE_SAVED_SECRET");
+      writeFileSync(join(target, grant), "[]");
+    }
     mkdirSync(join(source, "attachments"));
     writeFileSync(join(source, "attachments", "user-note.txt"), "A user-pasted secret is not silently redacted.");
     writeFileSync(join(source, "vm-home", "project.txt"), "ordinary managed VM file");
@@ -414,7 +480,7 @@ describe("encrypted full workspace backups", () => {
     const manifest = readJson(join(staging, "manifest.json"));
     expect(manifest).not.toHaveProperty("credentials");
     expect(manifest.summary).not.toHaveProperty("includesCredentials");
-    for (const path of authPaths) expect(existsSync(join(staging, "data", path))).toBe(false);
+    for (const path of [...authPaths, ...grants]) expect(existsSync(join(staging, "data", path))).toBe(false);
     for (const entry of manifest.entries) if (entry.type === "file") expect(readFileSync(join(staging, "data", entry.path), "utf8")).not.toContain("SOURCE_SAVED_SECRET");
     commitPendingWorkspaceRestore(target, staged.id);
     applyPendingWorkspaceRestore(target);
@@ -1165,5 +1231,275 @@ describe("encrypted full workspace backups", () => {
     expect(() => removeWorkspaceBackupJob(root, staged.id)).toThrow(/needed/);
     applyPendingWorkspaceRestore(root);
     expect(() => removeWorkspaceBackupJob(root, staged.id)).toThrow(/needed/);
+  });
+
+  it("excludes local VM app profiles, installed apps, caches, dangling links, excluded-target symlinks and live sockets while preserving destination VM dirs on restore", async () => {
+    const source = directory();
+    const outside = directory();
+    writeFileSync(join(outside, "outside.txt"), "must not leak");
+    const vmHome = join(source, "vm-homes", "bot-vm");
+    mkdirSync(join(vmHome, ".app-profiles", "messenger"), { recursive: true });
+    writeFileSync(join(vmHome, ".app-profiles", "messenger", "session.dat"), "source-app-secret");
+    mkdirSync(join(vmHome, ".browser-profiles", "chrome"), { recursive: true });
+    writeFileSync(join(vmHome, ".browser-profiles", "chrome", "Cookies"), "source-browser-cookie");
+    mkdirSync(join(vmHome, "apps", "demo"), { recursive: true });
+    writeFileSync(join(vmHome, "apps", "demo", "launcher"), "binary");
+    symlinkSync(join(outside, "missing"), join(vmHome, "apps", "demo", "lib.so"));
+    mkdirSync(join(vmHome, ".cache", "fontconfig"), { recursive: true });
+    writeFileSync(join(vmHome, ".cache", "fontconfig", "index"), "cached");
+    mkdirSync(join(vmHome, ".dbus", "session-bus"), { recursive: true });
+    writeFileSync(join(vmHome, ".dbus", "session-bus", "id"), "dbus");
+    mkdirSync(join(vmHome, ".local", "share", "Trash", "files"), { recursive: true });
+    writeFileSync(join(vmHome, ".local", "share", "Trash", "files", "old.txt"), "trash");
+    mkdirSync(join(vmHome, "notes"), { recursive: true });
+    writeFileSync(join(vmHome, "notes", "keep.txt"), "durable vm note");
+    mkdirSync(join(vmHome, ".desktop-apps", "local"), { recursive: true });
+    writeFileSync(join(vmHome, ".desktop-apps", "local", "state.txt"), "archived-desktop-app-state");
+    symlinkSync(join(outside, "missing"), join(vmHome, "notes", "dangling-link"));
+    // Security: internal symlinks under vm-homes/<id>/ pointing at excluded auth or runtime paths must never be dereferenced into the archive.
+    const dirLinkType = process.platform === "win32" ? "junction" : "dir";
+    symlinkSync(join(vmHome, ".app-profiles"), join(vmHome, "notes", "steal-app-profiles"), dirLinkType);
+    symlinkSync(join(vmHome, ".browser-profiles"), join(vmHome, "notes", "steal-browser-profiles"), dirLinkType);
+    symlinkSync(join(vmHome, "apps"), join(vmHome, "notes", "link-apps"), dirLinkType);
+    if (process.platform !== "win32") {
+      symlinkSync(join(vmHome, ".browser-profiles", "chrome", "Cookies"), join(vmHome, "notes", "steal-cookie"));
+      writeFileSync(join(vmHome, ".app-profiles", "messenger", "psk.key."), "trailing-dot-linux-file");
+    }
+    const socketServer = process.platform === "win32" ? null : createNetServer();
+    if (socketServer) await new Promise<void>((resolve, reject) => {
+      socketServer.once("error", reject);
+      socketServer.listen(join(vmHome, "SingletonSocket"), resolve);
+    });
+
+    let exported: Awaited<ReturnType<typeof createWorkspaceBackup>>;
+    try {
+      exported = await createWorkspaceBackup(source, { password: PASSWORD });
+    } finally {
+      if (socketServer) await new Promise<void>((resolve) => socketServer.close(() => resolve()));
+    }
+
+    expect(omittedFromWorkspaceBackup("vm-homes/bot-vm/.app-profiles/messenger/psk.key.")).toBe(true);
+    expect(omittedFromWorkspaceBackup("vm-homes/bot-vm/apps/demo/lib.so")).toBe(true);
+    expect(omittedFromWorkspaceBackup("vm-homes/bot-vm/.cache/fontconfig/index")).toBe(true);
+    expect(exported.summary.warnings.some((w) => w.includes("vm-homes/bot-vm/notes/dangling-link"))).toBe(true);
+    if (process.platform !== "win32") {
+      expect(exported.summary.warnings.some((w) => w.includes("vm-homes/bot-vm/SingletonSocket"))).toBe(true);
+    }
+
+    const target = directory();
+    mkdirSync(join(target, "vm-homes", "bot-vm", ".app-profiles", "messenger"), { recursive: true });
+    writeFileSync(join(target, "vm-homes", "bot-vm", ".app-profiles", "messenger", "session.dat"), "dest-app-session");
+    mkdirSync(join(target, "vm-homes", "bot-vm", "apps", "installed"), { recursive: true });
+    writeFileSync(join(target, "vm-homes", "bot-vm", "apps", "installed", "bin"), "dest-app-bin");
+    mkdirSync(join(target, "vm-homes", "bot-vm", ".desktop-apps", "local"), { recursive: true });
+    writeFileSync(join(target, "vm-homes", "bot-vm", ".desktop-apps", "local", "stale.txt"), "dest-stale-state");
+    const staged = await stageWorkspaceBackup(target, exported.path, { password: PASSWORD });
+    const stagedData = join(target, ".backups", staged.id, "staged", "data", "vm-homes", "bot-vm");
+    expect(readFileSync(join(stagedData, "notes", "keep.txt"), "utf8")).toBe("durable vm note");
+    expect(readFileSync(join(stagedData, ".desktop-apps", "local", "state.txt"), "utf8")).toBe("archived-desktop-app-state");
+    expect(existsSync(join(stagedData, ".app-profiles"))).toBe(false);
+    expect(existsSync(join(stagedData, ".browser-profiles"))).toBe(false);
+    expect(existsSync(join(stagedData, "apps"))).toBe(false);
+    expect(existsSync(join(stagedData, ".cache"))).toBe(false);
+    expect(existsSync(join(stagedData, ".dbus"))).toBe(false);
+    expect(existsSync(join(stagedData, ".local", "share", "Trash"))).toBe(false);
+    expect(existsSync(join(stagedData, "notes", "dangling-link"))).toBe(false);
+    expect(existsSync(join(stagedData, "notes", "steal-app-profiles"))).toBe(false);
+    expect(existsSync(join(stagedData, "notes", "steal-browser-profiles"))).toBe(false);
+    expect(existsSync(join(stagedData, "notes", "steal-cookie"))).toBe(false);
+    expect(existsSync(join(stagedData, "notes", "link-apps"))).toBe(false);
+
+    commitPendingWorkspaceRestore(target, staged.id);
+    expect(applyPendingWorkspaceRestore(target)).toMatchObject({ restored: true });
+    expect(readFileSync(join(target, "vm-homes", "bot-vm", "notes", "keep.txt"), "utf8")).toBe("durable vm note");
+    expect(readFileSync(join(target, "vm-homes", "bot-vm", ".app-profiles", "messenger", "session.dat"), "utf8")).toBe("dest-app-session");
+    expect(readFileSync(join(target, "vm-homes", "bot-vm", "apps", "installed", "bin"), "utf8")).toBe("dest-app-bin");
+    expect(readFileSync(join(target, "vm-homes", "bot-vm", ".desktop-apps", "local", "state.txt"), "utf8")).toBe("archived-desktop-app-state");
+    expect(existsSync(join(target, "vm-homes", "bot-vm", ".desktop-apps", "local", "stale.txt"))).toBe(false);
+  });
+
+  it("still restores an archive from a release that exported vm-homes/.app-profiles without installing it, while rejecting noncanonical spellings", async () => {
+    const source = directory();
+    const exported = await createWorkspaceBackup(source, { password: PASSWORD });
+    const probe = await stageWorkspaceBackup(source, exported.path, { password: PASSWORD });
+    const base = readJson(join(source, ".backups", probe.id, "staged", "manifest.json"));
+    const legacySession = "SOURCE_LEGACY_APP_SESSION";
+    const note = "kept-from-legacy";
+    const file = (path: string, content: string) => ({ path, type: "file", size: Buffer.byteLength(content), mode: 0o600, sha256: createHash("sha256").update(content).digest("hex") });
+    const dir = (path: string) => ({ path, type: "directory", size: 0, mode: 0o700 });
+    const legacyManifest = {
+      ...base,
+      entries: [
+        dir("vm-homes"),
+        dir("vm-homes/bot-vm"),
+        dir("vm-homes/bot-vm/.app-profiles"),
+        dir("vm-homes/bot-vm/.app-profiles/messenger"),
+        file("vm-homes/bot-vm/.app-profiles/messenger/session.dat", legacySession),
+        file("note.txt", note),
+      ],
+      summary: { ...base.summary, directories: 4, files: 2, bytes: Buffer.byteLength(legacySession) + Buffer.byteLength(note) },
+    };
+    const legacyArchive = encryptedPayload(source, Buffer.concat([
+      tarEntry("manifest.json", "File", JSON.stringify(legacyManifest)),
+      tarEntry("data", "Directory"),
+      tarEntry("data/vm-homes", "Directory"),
+      tarEntry("data/vm-homes/bot-vm", "Directory"),
+      tarEntry("data/vm-homes/bot-vm/.app-profiles", "Directory"),
+      tarEntry("data/vm-homes/bot-vm/.app-profiles/messenger", "Directory"),
+      tarEntry("data/vm-homes/bot-vm/.app-profiles/messenger/session.dat", "File", legacySession),
+      tarEntry("data/note.txt", "File", note),
+      Buffer.alloc(1024),
+    ]));
+
+    const target = directory();
+    mkdirSync(join(target, "vm-homes", "bot-vm", ".app-profiles", "messenger"), { recursive: true });
+    writeFileSync(join(target, "vm-homes", "bot-vm", ".app-profiles", "messenger", "session.dat"), "DEST_APP_SESSION");
+    const staged = await stageWorkspaceBackup(target, legacyArchive, { password: PASSWORD });
+    commitPendingWorkspaceRestore(target, staged.id);
+    expect(applyPendingWorkspaceRestore(target)).toMatchObject({ restored: true });
+    expect(readFileSync(join(target, "note.txt"), "utf8")).toBe(note);
+    expect(readFileSync(join(target, "vm-homes", "bot-vm", ".app-profiles", "messenger", "session.dat"), "utf8")).toBe("DEST_APP_SESSION");
+
+    // Noncanonical casing remains rejected on stage/validate.
+    const nonCanonicalManifest = {
+      ...base,
+      entries: [
+        dir("vm-homes"),
+        dir("vm-homes/bot-vm"),
+        dir("vm-homes/bot-vm/.App-Profiles"),
+        file("vm-homes/bot-vm/.App-Profiles/session.dat", legacySession),
+      ],
+      summary: { ...base.summary, directories: 3, files: 1, bytes: Buffer.byteLength(legacySession) },
+    };
+    const badArchive = encryptedPayload(source, Buffer.concat([
+      tarEntry("manifest.json", "File", JSON.stringify(nonCanonicalManifest)),
+      tarEntry("data", "Directory"),
+      tarEntry("data/vm-homes", "Directory"),
+      tarEntry("data/vm-homes/bot-vm", "Directory"),
+      tarEntry("data/vm-homes/bot-vm/.App-Profiles", "Directory"),
+      tarEntry("data/vm-homes/bot-vm/.App-Profiles/session.dat", "File", legacySession),
+      Buffer.alloc(1024),
+    ]));
+    await expect(stageWorkspaceBackup(directory(), badArchive, { password: PASSWORD })).rejects.toThrow(/Unsafe/);
+  });
+
+  it("supports core-only backup scope that excludes task-workspaces and vm-homes and keeps live destination folders in place on restore", async () => {
+    const source = directory();
+    json(join(source, "bots.json"), [{ id: "bot", name: "Bot" }]);
+    mkdirSync(join(source, "workspaces", "bot"), { recursive: true });
+    writeFileSync(join(source, "workspaces", "bot", "MEMORY.md"), "# Durable memory\n");
+    mkdirSync(join(source, "task-workspaces", "bot", "thread-1"), { recursive: true });
+    writeFileSync(join(source, "task-workspaces", "bot", "thread-1", "scratch.txt"), "huge scratch");
+    mkdirSync(join(source, "vm-homes", "bot-vm", "notes"), { recursive: true });
+    writeFileSync(join(source, "vm-homes", "bot-vm", "notes", "vm.txt"), "vm file");
+
+    const exported = await createWorkspaceBackup(source, { password: PASSWORD, coreOnly: true });
+    expect(exported.summary.scope).toBe("core-only");
+    expect(exported.summary.warnings.some((w) => w.includes("Core-only backup"))).toBe(true);
+
+    const target = directory();
+    mkdirSync(join(target, "task-workspaces", "bot", "live-thread"), { recursive: true });
+    writeFileSync(join(target, "task-workspaces", "bot", "live-thread", "work.txt"), "live destination work");
+    mkdirSync(join(target, "vm-homes", "bot-vm", "notes"), { recursive: true });
+    writeFileSync(join(target, "vm-homes", "bot-vm", "notes", "live-vm.txt"), "live destination vm");
+    mkdirSync(join(target, "vm-homes", "bot-vm", ".app-profiles", "messenger"), { recursive: true });
+    writeFileSync(join(target, "vm-homes", "bot-vm", ".app-profiles", "messenger", "session.dat"), "live destination session");
+
+    const staged = await stageWorkspaceBackup(target, exported.path, { password: PASSWORD });
+    expect(staged.summary.scope).toBe("core-only");
+    const stagedData = join(target, ".backups", staged.id, "staged", "data");
+    expect(readFileSync(join(stagedData, "workspaces", "bot", "MEMORY.md"), "utf8")).toBe("# Durable memory\n");
+    expect(existsSync(join(stagedData, "task-workspaces"))).toBe(false);
+    expect(existsSync(join(stagedData, "vm-homes"))).toBe(false);
+
+    commitPendingWorkspaceRestore(target, staged.id);
+    expect(applyPendingWorkspaceRestore(target)).toMatchObject({ restored: true });
+    expect(readFileSync(join(target, "workspaces", "bot", "MEMORY.md"), "utf8")).toBe("# Durable memory\n");
+    expect(readFileSync(join(target, "task-workspaces", "bot", "live-thread", "work.txt"), "utf8")).toBe("live destination work");
+    expect(readFileSync(join(target, "vm-homes", "bot-vm", "notes", "live-vm.txt"), "utf8")).toBe("live destination vm");
+    expect(readFileSync(join(target, "vm-homes", "bot-vm", ".app-profiles", "messenger", "session.dat"), "utf8")).toBe("live destination session");
+    expect(existsSync(join(target, ".backups", `safety-${staged.id}`, "data", "task-workspaces"))).toBe(false);
+    expect(existsSync(join(target, ".backups", `safety-${staged.id}`, "data", "vm-homes"))).toBe(false);
+
+    // A forged core-only archive claiming scope: "core-only" while still smuggling task-workspaces entries is rejected.
+    const base = readJson(join(target, ".backups", staged.id, "staged", "manifest.json"));
+    const smuggled = "smuggled";
+    const forgedManifest = {
+      ...base,
+      entries: [
+        { path: "task-workspaces", type: "directory", size: 0, mode: 0o700 },
+        { path: "task-workspaces/evil.txt", type: "file", size: Buffer.byteLength(smuggled), mode: 0o600, sha256: createHash("sha256").update(smuggled).digest("hex") },
+      ],
+      summary: { ...base.summary, scope: "core-only", directories: 1, files: 1, bytes: Buffer.byteLength(smuggled) },
+    };
+    const forgedArchive = encryptedPayload(source, Buffer.concat([
+      tarEntry("manifest.json", "File", JSON.stringify(forgedManifest)),
+      tarEntry("data", "Directory"),
+      tarEntry("data/task-workspaces", "Directory"),
+      tarEntry("data/task-workspaces/evil.txt", "File", smuggled),
+      Buffer.alloc(1024),
+    ]));
+    await expect(stageWorkspaceBackup(directory(), forgedArchive, { password: PASSWORD })).rejects.toThrow(/Unsafe/);
+  });
+
+  it("applies source-relative exclusions through VM-home directory links and skips core-only roots in provider-auth preflight and mixed-case dirs", async () => {
+    // 1. Directory link inside vm-homes pointing to ../.local must still exclude .local/share/Trash descendants.
+    const linkedSource = directory();
+    const vmBot = join(linkedSource, "vm-homes", "bot-vm");
+    mkdirSync(join(vmBot, ".local", "share", "Trash", "files"), { recursive: true });
+    mkdirSync(join(vmBot, ".local", "bin"), { recursive: true });
+    mkdirSync(join(vmBot, "notes"), { recursive: true });
+    writeFileSync(join(vmBot, ".local", "share", "Trash", "files", "discarded.txt"), "discarded trash");
+    writeFileSync(join(vmBot, ".local", "bin", "tool.sh"), "#!/bin/sh\necho ok\n");
+    symlinkSync(join(vmBot, ".local"), join(vmBot, "notes", "local-copy"), process.platform === "win32" ? "junction" : "dir");
+
+    const fullExport = await createWorkspaceBackup(linkedSource, { password: PASSWORD });
+    const fullTarget = directory();
+    const fullStaged = await stageWorkspaceBackup(fullTarget, fullExport.path, { password: PASSWORD });
+    const fullData = join(fullTarget, ".backups", fullStaged.id, "staged", "data");
+    expect(readFileSync(join(fullData, "vm-homes", "bot-vm", "notes", "local-copy", "bin", "tool.sh"), "utf8")).toContain("echo ok");
+    expect(existsSync(join(fullData, "vm-homes", "bot-vm", "notes", "local-copy", "share", "Trash"))).toBe(false);
+
+    // 2. Core-only export skips provider-storage preflight for paths inside excluded vm-homes/ and excludes mixed-case VM-Homes/.
+    const coreSource = directory();
+    mkdirSync(join(coreSource, "VM-Homes", "bot-vm"), { recursive: true });
+    writeFileSync(join(coreSource, "VM-Homes", "bot-vm", "notes.txt"), "mixed case vm home");
+    mkdirSync(join(coreSource, "vm-homes", "bot-vm", "provider-auth"), { recursive: true });
+    writeFileSync(join(coreSource, "vm-homes", "bot-vm", "provider-auth", "creds.json"), '{"token":"local"}');
+    json(join(coreSource, "config.json"), {
+      instances: {
+        claude: { driver: "claudeAgent", config: { configDir: join(coreSource, "vm-homes", "bot-vm", "provider-auth") } },
+      },
+    });
+    await expect(createWorkspaceBackup(coreSource, { password: PASSWORD })).rejects.toThrow(/Provider authentication storage/);
+    const coreExport = await createWorkspaceBackup(coreSource, { password: PASSWORD, coreOnly: true });
+    expect(coreExport.summary.scope).toBe("core-only");
+    const coreTarget = directory();
+    const coreStaged = await stageWorkspaceBackup(coreTarget, coreExport.path, { password: PASSWORD });
+    const coreData = join(coreTarget, ".backups", coreStaged.id, "staged", "data");
+    expect(existsSync(join(coreData, "VM-Homes"))).toBe(false);
+    expect(existsSync(join(coreData, "vm-homes"))).toBe(false);
+
+    // Round-trip restore of a core-only backup back onto the same machine succeeds even with provider auth under vm-homes/.
+    const sameMachineStaged = await stageWorkspaceBackup(coreSource, coreExport.path, { password: PASSWORD });
+    commitPendingWorkspaceRestore(coreSource, sameMachineStaged.id);
+    expect(applyPendingWorkspaceRestore(coreSource)).toMatchObject({ restored: true });
+    expect(readFileSync(join(coreSource, "vm-homes", "bot-vm", "provider-auth", "creds.json"), "utf8")).toBe('{"token":"local"}');
+
+    // Crash after writing restore-journal.json (phase: "applying") before creating safety-<id>/data rolls back cleanly and clears pending-restore.json.
+    const crashTarget = directory();
+    writeFileSync(join(crashTarget, "note.txt"), "keep-original");
+    const crashStaged = await stageWorkspaceBackup(crashTarget, coreExport.path, { password: PASSWORD });
+    commitPendingWorkspaceRestore(crashTarget, crashStaged.id);
+    json(join(crashTarget, ".backups", "restore-journal.json"), {
+      id: crashStaged.id,
+      phase: "applying",
+      existing: ["note.txt"],
+      incoming: ["config.json"],
+    });
+    expect(applyPendingWorkspaceRestore(crashTarget)).toMatchObject({ restored: false, rolledBack: true, id: crashStaged.id });
+    expect(existsSync(join(crashTarget, ".backups", "pending-restore.json"))).toBe(false);
+    expect(readJson(join(crashTarget, ".backups", "restore-journal.json"))).toMatchObject({ id: crashStaged.id, phase: "rolled-back" });
+    expect(readFileSync(join(crashTarget, "note.txt"), "utf8")).toBe("keep-original");
   });
 });

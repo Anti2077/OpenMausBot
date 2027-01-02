@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { WINKFOLD_BODY_WORDS } from "../shared/winkfold-bodies.ts";
 import { parseBotProfilePatch } from "./bot-profile.ts";
 
 describe("parseBotProfilePatch (strict — the paired boundary)", () => {
@@ -104,14 +105,7 @@ describe("parseBotProfilePatch (both modes)", () => {
 });
 
 describe("mascotBody", () => {
-  it("accepts a known body", () => {
-    expect(parseBotProfilePatch({ mascotBody: "blob" } as never, true)).toEqual({
-      ok: true,
-      patch: { mascotBody: "blob" },
-    });
-  });
-
-  it.each(["pumpkin", "laddu", "obj-mug"])("accepts the festival or object body %s", (mascotBody) => {
+  it.each(["pumpkin", "laddu", "obj-mug", "wf-bauhaus-dizzy"])("accepts the festival, object or Winkfold body %s", (mascotBody) => {
     expect(parseBotProfilePatch({ mascotBody } as never, true)).toEqual({
       ok: true,
       patch: { mascotBody },
@@ -125,9 +119,10 @@ describe("mascotBody", () => {
         "mascotBody must be cursor, blob, circle, squircle, capsule, drop, shield, hexagon, diamond, star, " +
         "pumpkin, ghost, witch, bat, cat, skull, monster, mummy, vampire, spider, " +
         "rocket, anaar, chakri, sparkler, bomb, laddu, chakli, jalebi, katli, karanji, " +
+        "santa, reindeer, snowman, tree, elf, bauble, present, bell, gingerbread, stocking, " +
         "obj-controller, obj-barbell, obj-mug, obj-lightbulb, obj-chat, obj-sprout, obj-watering-can, obj-book, " +
         "obj-brain, obj-bull, obj-bunny, obj-camera, obj-cat, obj-cloud, obj-egg, obj-ghost, obj-magnifier, " +
-        "obj-paint-brush, obj-palette, obj-rocket, or obj-witch-hat",
+        `obj-paint-brush, obj-palette, obj-rocket, obj-witch-hat, or a Winkfold body ${WINKFOLD_BODY_WORDS}`,
     });
   });
 });
@@ -202,5 +197,53 @@ describe("parseBotProfilePatch replyStyle", () => {
 
   it("rejects any other value", () => {
     expect(parseBotProfilePatch({ replyStyle: "terse" } as never)).toEqual({ ok: false, error: "replyStyle must be default or conversational" });
+  });
+});
+
+describe("starters (the cards of a bot's new-chat screen)", () => {
+  const refused = (starters: unknown) => parseBotProfilePatch({ starters } as never);
+
+  it("are taken tidied on both boundaries: trimmed, and a blank hint left out", () => {
+    const tidied = [
+      { title: "What's pending?", start: "What's pending?" },
+      { title: "Show the list", hint: "Open tasks", start: "Show the list" },
+    ];
+    for (const strict of [true, false]) {
+      expect(parseBotProfilePatch({ starters: [{ title: " What's pending? ", hint: "  ", start: "What's pending?" }, { title: "Show the list", hint: " Open tasks ", start: " Show the list " }] }, strict))
+        .toEqual({ ok: true, patch: { starters: tidied } });
+    }
+  });
+
+  it("are taken away by null or an empty list", () => {
+    expect(parseBotProfilePatch({ starters: null })).toEqual({ ok: true, patch: { starters: undefined } });
+    expect(parseBotProfilePatch({ starters: [] })).toEqual({ ok: true, patch: { starters: undefined } });
+  });
+
+  it("let a start run over lines, as the notes card's does", () => {
+    const start = "Turn the meeting notes below into a checklist.\n\nNotes:";
+    expect(parseBotProfilePatch({ starters: [{ title: "Notes", start }] }, true)).toEqual({ ok: true, patch: { starters: [{ title: "Notes", start }] } });
+  });
+
+  it("refuse what a card cannot hold, and say what", () => {
+    expect(refused("card")).toEqual({ ok: false, error: "starters must be a list of cards" });
+    const five = Array.from({ length: 5 }, (_, index) => ({ title: `Card ${index}`, start: "Go" }));
+    expect(refused(five)).toEqual({ ok: false, error: "a bot brings at most 4 cards" });
+    expect(refused(five.slice(0, 4))).toMatchObject({ ok: true });
+    expect(refused([{ start: "Go" }])).toEqual({ ok: false, error: "a starter's title must be a string" });
+    expect(refused([{ title: "  ", start: "Go" }])).toEqual({ ok: false, error: "a starter needs a title" });
+    expect(refused([{ title: "One" }])).toEqual({ ok: false, error: "a starter's start must be a string" });
+    expect(refused([{ title: "One", start: " \n " }])).toEqual({ ok: false, error: "a starter needs a start" });
+    expect(refused([{ title: "x".repeat(81), start: "Go" }])).toEqual({ ok: false, error: "a starter's title must be at most 80 characters" });
+    expect(refused([{ title: "One", hint: "x".repeat(121), start: "Go" }])).toEqual({ ok: false, error: "a starter's hint must be at most 120 characters" });
+    expect(refused([{ title: "One", start: "x".repeat(401) }])).toEqual({ ok: false, error: "a starter's start must be at most 400 characters" });
+    expect(refused([{ title: "Two\nlines", start: "Go" }])).toEqual({ ok: false, error: "a starter's title must fit on one line" });
+    expect(refused([{ title: "One", hint: "Two\nlines", start: "Go" }])).toEqual({ ok: false, error: "a starter's hint must fit on one line" });
+  });
+
+  it("refuse a key a card does not have, by that key, and not as a profile field", () => {
+    for (const strict of [true, false]) {
+      expect(parseBotProfilePatch({ starters: [{ title: "One", start: "Go", text: "old key" }] } as never, strict)).toEqual({ ok: false, error: 'Unrecognized key: "text"' });
+    }
+    expect(parseBotProfilePatch({ starters: [], colour: "red" } as never, true)).toEqual({ ok: false, error: "unsupported profile field: colour" });
   });
 });

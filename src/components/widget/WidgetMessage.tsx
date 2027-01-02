@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { CircleAlert, X } from "lucide-react";
 import type { Message } from "@/state/store";
 import { useStoreRef } from "@/state/store-ref";
@@ -23,7 +23,7 @@ import { WIDGET_COMPACT_BELOW, widgetActionUrl, widgetThreadTarget, WidgetButton
 import { kids } from "./widget-style";
 import { newWidgetSendId, sendWidgetAction, type WidgetSendResult } from "./widget-send";
 
-const WIDTH: Record<string, string> = { sm: "max-w-[360px]", md: "max-w-[440px]", lg: "max-w-[600px]", full: "max-w-[600px]" };
+const WIDTH: Record<string, string> = { sm: "max-w-[360px]", md: "max-w-[440px]", lg: "max-w-[600px] team-look:max-w-[560px]", full: "max-w-[600px] team-look:max-w-[560px]" };
 const SURFACE = "w-full overflow-hidden rounded-2xl bg-composer ring-1 ring-composer-ring transition-opacity";
 const SENT_MS = 1600;
 
@@ -33,28 +33,54 @@ function labelledFields(node: WidgetNode, into = new Set<string>()): Set<string>
   return into;
 }
 
+const WORDS = new Set(["Text", "Title", "Caption", "Markdown"]);
+const linesOf = (node: WidgetNode): string[] => [...(WORDS.has(node.type) ? [widgetString(node, "value") ?? ""] : []), ...kids(node).flatMap(linesOf)];
+
+/** What outlives a card's change: whether it was pressed here, and whether the keyboard was in it as it went. */
+interface Stay { pressed: boolean; focused: boolean }
+
 function isEmpty(field: WidgetField, values: WidgetValues, other: WidgetOther): boolean {
   if (Object.hasOwn(other, field.name)) return !other[field.name]!.trim();
   const value = values[field.name];
   return field.type === "Checkbox" ? value !== true : typeof value !== "string" || !value.trim();
 }
 
-/** `viewOnly`: shown in a room, where a press would speak for everyone; links and thread jumps still open. */
-export function WidgetMessage({ botId, threadId, message, viewOnly }: { botId: string; threadId?: string; message: Message; viewOnly?: boolean }) {
+export function WidgetMessage({ botId, groupId, threadId, message, viewOnly }: { botId: string; groupId?: string; threadId?: string; message: Message; viewOnly?: boolean }) {
   const simple = !useAdvancedMode();
   const serverCard = (message as { serverCard?: true }).serverCard === true;
   const locale = activeLocale();
   const payload = useMemo(() => (message.widget?.root ? localizedCard(message.widget, serverCard, locale) : message.widget), [message.widget, serverCard, locale]);
+  const stay = useRef<Stay>({ pressed: false, focused: false });
+  const news = useNews(payload, stay);
   if (!payload?.root || typeof payload.root !== "object" || typeof payload.root.type !== "string") {
     return message.text
       ? <div data-chat-bubble={simple ? "simple" : ""} className={plainBotBubble(simple)}>{message.text}</div>
       : null;
   }
-  // Replacing a widget renumbers node ids, so a new revision remounts the card.
-  return <WidgetCard key={payload.rev ?? 0} botId={botId} threadId={threadId} messageId={message.id} payload={payload} viewOnly={viewOnly === true} />;
+  // Replacing a widget renumbers node ids, so a new revision remounts the card. Outside it, the live region is there before its words are.
+  return (
+    <>
+      <WidgetCard key={payload.rev ?? 0} botId={botId} groupId={groupId} threadId={threadId} messageId={message.id} payload={payload} viewOnly={viewOnly === true} stay={stay} />
+      <span role="status" className="sr-only">{news}</span>
+    </>
+  );
 }
 
-function WidgetCard({ botId, threadId, messageId, payload, viewOnly }: { botId: string; threadId?: string; messageId: string; payload: WidgetPayload; viewOnly: boolean }) {
+/** What is new in a card since the person pressed something in it. */
+function useNews(payload: WidgetPayload | undefined, stay: RefObject<Stay>): string {
+  const [news, setNews] = useState("");
+  const shown = useRef(payload);
+  useEffect(() => {
+    const before = shown.current;
+    shown.current = payload;
+    if (!payload?.root || !before?.root || payload.rev === before.rev || !stay.current.pressed) return;
+    const old = linesOf(before.root);
+    setNews(linesOf(payload.root).filter((line) => !old.includes(line)).join(" "));
+  }, [payload, stay]);
+  return news;
+}
+
+function WidgetCard({ botId, groupId, threadId, messageId, payload, viewOnly, stay }: { botId: string; groupId?: string; threadId?: string; messageId: string; payload: WidgetPayload; viewOnly: boolean; stay: RefObject<Stay> }) {
   const root = payload.root;
   const store = useStoreRef();
   const { flushBotPatches } = useStoreActions();
@@ -85,6 +111,13 @@ function WidgetCard({ botId, threadId, messageId, payload, viewOnly }: { botId: 
     observer.observe(element);
     return () => observer.disconnect();
   }, []);
+  useLayoutEffect(() => {
+    if (stay.current.focused) frame.current?.focus({ preventScroll: true });
+    stay.current.focused = false;
+    const kept = stay.current;
+    // Runs before the old card leaves the page.
+    return () => { kept.focused = frame.current?.contains(document.activeElement) ?? false; };
+  }, [stay]);
   const [edits, setEdits] = useState<WidgetValues>({});
   const [otherEdits, setOtherEdits] = useState<WidgetOther>({});
   const [pending, setPending] = useState<string>();
@@ -152,6 +185,7 @@ function WidgetCard({ botId, threadId, messageId, payload, viewOnly }: { botId: 
     const sendId = retry.current?.key === key ? retry.current.sendId : newWidgetSendId();
     retry.current = { key, sendId };
     sendingNow.current = true;
+    stay.current.pressed = true;
     answering.current = entry.tone !== undefined;
     setRowSpoke(false);
     setSettledHere(undefined);
@@ -161,7 +195,7 @@ function WidgetCard({ botId, threadId, messageId, payload, viewOnly }: { botId: 
     // Pending bot settings save before the press starts a turn; if that save fails, nothing is posted.
     const saved: Promise<unknown> = Promise.resolve().then(() => flushBotPatches(botId));
     const unsaved = (): WidgetSendResult => ({ ok: false, refused: false });
-    void saved.then(() => sendWidgetAction({ botId, threadId, messageId, ref, rev: payload.rev ?? 0, values: sending, other: sendingOther, sendId }), unsaved).then((result) => {
+    void saved.then(() => sendWidgetAction({ botId, groupId, threadId, messageId, ref, rev: payload.rev ?? 0, values: sending, other: sendingOther, sendId }), unsaved).then((result) => {
       sendingNow.current = false;
       if (!mounted.current) return;
       if (!result.ok) {
@@ -231,12 +265,13 @@ function WidgetCard({ botId, threadId, messageId, payload, viewOnly }: { botId: 
       <div
         ref={watch}
         role="group"
+        tabIndex={-1}
         aria-label={name}
         aria-busy={pending !== undefined || undefined}
         data-widget={messageId}
         data-widget-state={settled ? "settled" : viewOnly ? "view-only" : pending !== undefined ? "sending" : "live"}
         data-widget-compact={compact || undefined}
-        className={cn("w-full text-start", WIDTH[widgetString(root, "size") ?? "lg"] ?? WIDTH.lg)}
+        className={cn("w-full rounded-2xl text-start", WIDTH[widgetString(root, "size") ?? "lg"] ?? WIDTH.lg)}
       >
         <div className={cn(SURFACE, pending !== undefined && "opacity-[0.55]")}>
           {headed && (

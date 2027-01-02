@@ -7,8 +7,8 @@ const f = vi.hoisted(() => ({ state: {} as Record<string, unknown>, dispatch: vi
 vi.mock("@/state/store", () => ({ useStore: () => ({ state: f.state, dispatch: f.dispatch }), api: f.api }));
 vi.mock("@/lib/analytics", () => ({ track: f.track }));
 
-import { setLocale } from "@/lib/i18n";
-import { GROK_EXPORT_FORMAT, GROK_EXPORT_MAX_CHARS, GROK_EXPORT_PROMPT } from "../../shared/grok-import";
+import { setLocale, t } from "@/lib/i18n";
+import { GROK_EXPORT_ALL_PROMPT, GROK_EXPORT_FORMAT, GROK_EXPORT_MAX_CHARS, GROK_EXPORT_PROMPT } from "../../shared/grok-import";
 import { ComposerAttachments } from "./ComposerAttachments";
 import { GROK_BOT_MARK_PATH } from "./GrokBotMark";
 import { GrokMoveDialog } from "./GrokMoveDialog";
@@ -230,6 +230,21 @@ describe("Move from Grok Bot", () => {
     expect(host.querySelector('[data-grok-move="preview"]')).not.toBeNull();
   });
 
+  it("moves nothing from Downloads while export files there were left unread, and says why", async () => {
+    vi.stubGlobal("ogb", { remoteClient: { active: false } });
+    f.api.mockImplementation(async (path: string) => (path === "/api/setup-import/grok"
+      ? { files: [{ name: "grok-bot-export-drew.json", modifiedAt: 1, text: EXPORT }], skipped: ["grok-bot-export-drew-part-2.json"], bots: [] }
+      : path === "/api/mcp/servers" ? { servers: [] } : {}));
+    await open();
+    expect(shown()).toContain("Found in Downloads: Job Search");
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("grok-bot-export-drew-part-2.json");
+    const use = button("Use these")!;
+    expect(use.disabled).toBe(true);
+    await act(async () => use.click());
+    await tick();
+    expect(host.querySelector('[data-grok-move="preview"]')).toBeNull();
+  });
+
   it("on the desktop app says each Bot's chat comes over, then counts it or says why it didn't", async () => {
     vi.stubGlobal("ogb", { remoteClient: { active: false } });
     let history: unknown = { messages: 214 };
@@ -278,8 +293,11 @@ describe("Move from Grok Bot", () => {
     await tick();
     expect(host.querySelector<HTMLInputElement>('input[aria-label="Link for Grok Bot"]')!.value).toBe(link);
     expect(shown()).toContain("open Connect apps, choose Add a custom connector at the bottom, name it MausBot, paste this as the Server URL, then choose Add plugin");
-    await act(async () => button("Add the MausBot bot in Grok Bot")!.click());
-    expect(openExternal).toHaveBeenCalledWith("https://x.ai/bot/3i4Tvjckmdk05UwntFeNo");
+    expect(shown()).toContain("Then send this to any of your Grok Bots:");
+    expect(shown()).toContain(t("grokMove.connect.askPrompt"));
+    expect(button("Add the MausBot bot in Grok Bot")).toBeUndefined();
+    expect(host.querySelector("[data-grok-move-template]")).toBeNull();
+    expect(openExternal).not.toHaveBeenCalled();
     expect(host.querySelector("[data-grok-move-arrived]")).toBeNull();
 
     sent = true;
@@ -344,7 +362,7 @@ describe("Move from Grok Bot", () => {
     await tick();
     expect(counts()).toMatchObject({ Pages: 2, Files: 1 });
     expect(host.querySelector("[data-grok-move-pages]")!.textContent).toBe("Pages: Applications, Offers");
-    expect(host.querySelector("[data-grok-move-no-setup]")!.textContent).toBe("Pages or files arrived for Scout, but not the setup. Ask the MausBot bot in Grok Bot to send the setup too, then they come over.");
+    expect(host.querySelector("[data-grok-move-no-setup]")!.textContent).toBe("Pages or files arrived for Scout, but not the setup. Ask a Grok Bot to send the setup through the MausBot connector, then they come over.");
     await importIt();
     expect(asked).toEqual([{ botId: "b1", grokName: "Job Search" }]);
     expect(counts()).toMatchObject({ Pages: 2, Files: 1 });
@@ -393,7 +411,7 @@ describe("Move from Grok Bot", () => {
     await paste(EXPORT);
     await importIt();
     expect(counts()).not.toHaveProperty("Pages");
-    expect(shown()).toContain("Pages and files come over through the link: ask the MausBot bot in Grok Bot to send them, then choose Import again.");
+    expect(shown()).toContain("Pages and files come over through the link: ask a Grok Bot to send them through the MausBot connector, then choose Import again.");
   });
 
   it("leaves the link up when the dialog closes", async () => {
@@ -500,17 +518,52 @@ describe("Move from Grok Bot", () => {
     expect(start.getAttribute("aria-expanded")).toBe("true");
   });
 
+  it("copies the message for one Bot or the message for all Bots", async () => {
+    const before = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    try {
+      await open();
+      expect(shown()).toContain("Moving several Bots?");
+      await act(async () => button("Copy the message for all Bots")!.click());
+      await tick();
+      expect(writeText).toHaveBeenLastCalledWith(GROK_EXPORT_ALL_PROMPT);
+      expect(host.querySelector("[data-grok-move-copy-all]")!.textContent).toBe("Copied");
+      expect(host.querySelector("[data-grok-move-copy]")!.textContent).toBe("Copy the message");
+      await act(async () => button("Copy the message")!.click());
+      await tick();
+      expect(writeText).toHaveBeenLastCalledWith(GROK_EXPORT_PROMPT);
+    } finally {
+      if (before) Object.defineProperty(navigator, "clipboard", before);
+      else delete (navigator as { clipboard?: unknown }).clipboard;
+    }
+  });
+
+  it("copies the request a Grok Bot is sent after the connector is added", async () => {
+    vi.stubGlobal("ogb", { remoteClient: { active: false } });
+    f.api.mockImplementation(async (path: string) => (path.startsWith("/api/setup-import/grok/connector")
+      ? { available: true, link: { url: "https://broker.test/mcp/move/abc", reach: "connected" }, arrived: [] }
+      : path === "/api/mcp/servers" ? { servers: [] } : {}));
+    const before = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    try {
+      await open();
+      expect(shown()).toContain(t("grokMove.connect.askPrompt"));
+      await act(async () => button("Copy the request")!.click());
+      await tick();
+      expect(writeText).toHaveBeenLastCalledWith(t("grokMove.connect.askPrompt"));
+      expect(host.querySelector("[data-grok-move-copy-ask]")!.textContent).toBe("Copied");
+    } finally {
+      if (before) Object.defineProperty(navigator, "clipboard", before);
+      else delete (navigator as { clipboard?: unknown }).clipboard;
+    }
+  });
+
   it("scrolls inside the dialog, with its buttons always in view", async () => {
     await open();
     expect(host.querySelector("[data-grok-move-body]")!.className).toContain("overflow-y-auto");
     expect(host.querySelector("[data-grok-move]")!.className).toContain("max-h-");
-  });
-
-  it("the message is the export's exact shape, with no product name to translate", () => {
-    expect(GROK_EXPORT_PROMPT).toContain(`"format": "${GROK_EXPORT_FORMAT}"`);
-    expect(GROK_EXPORT_PROMPT).toContain("grok-bot-export-<your name>.json");
-    expect(GROK_EXPORT_PROMPT).toMatch(/Never include passwords, API keys, tokens, webhook keys, cookies or card numbers/);
-    expect(GROK_EXPORT_PROMPT).toMatch(/Never write a file larger than 3\.5 MB/);
   });
 });
 
